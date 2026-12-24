@@ -43,6 +43,10 @@ MODEL_URL = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1
 MODEL_SHA256 = "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063"
 CACHE_DIR = Path(os.environ.get("BOOKSPOTTER_CACHE", Path.home() / ".cache" / "bookspotter"))
 BOOK_CLASS = 73  # "book" in COCO
+TRAINED_MODEL = Path(__file__).parent / "book_detector.onnx"  # made by training/, see the README
+# Least scores for a book: one kept without support, one several views found, a
+# faint one in line with others, and one from a single look (see combine_boxes).
+TRAINED_CUTS, GENERAL_CUTS = (0.45, 0.35, 0.2, 0.4), (0.25, 0.12, 0.05, 0.25)
 SMALL_PHOTO = 1600  # pixels on the long side; below this, a full shelf's spines are hard to read
 VAGUE_SUBJECTS = {"fiction", "general", "nonfiction", "non-fiction", "large type books", "accessible book",
                   "protected daisy", "in library", "fiction, general", "new york times bestseller", "open library staff picks"}
@@ -125,14 +129,18 @@ class Book:
 # ----------------------------------------------------------------- detection
 
 class BookDetector:
-    """YOLOX-s, COCO weights, filtered to the 'book' class."""
+    """YOLOX-s tuned on marked shelves or, without that file, its general COCO
+    weights. Only the 'book' class is used."""
     SIZE = 640
 
     def __init__(self, min_score: float = 0.05):
         """Weak finds are kept: combine_boxes() decides, once every view is in."""
         import onnxruntime as ort
         self.min_score = min_score
-        self.session = ort.InferenceSession(str(self._model_path()), providers=["CPUExecutionProvider"])
+        trained = TRAINED_MODEL.exists()
+        self.cuts = TRAINED_CUTS if trained else GENERAL_CUTS
+        path = TRAINED_MODEL if trained else self._general_model()
+        self.session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
         self.input = self.session.get_inputs()[0].name
         grids, strides = [], []
         for s in (8, 16, 32):
@@ -143,7 +151,7 @@ class BookDetector:
         self.grid, self.stride = np.concatenate(grids), np.concatenate(strides)
 
     @staticmethod
-    def _model_path() -> Path:
+    def _general_model() -> Path:
         path = CACHE_DIR / "yolox_s.onnx"
         if path.exists():
             return path
@@ -396,25 +404,29 @@ def _in_line(box: np.ndarray, others: np.ndarray) -> bool:
                  & (gap < np.maximum(thick, thicks))).any())
 
 
-def combine_boxes(views: list[tuple[tuple, np.ndarray]], lines: list[Line] = ()) -> list[tuple]:
+def combine_boxes(views: list[tuple[tuple, np.ndarray]], lines: list[Line] = (),
+                  cuts: tuple = GENERAL_CUTS) -> list[tuple]:
     """Settle on one box per book from several looks at the same image.
 
     Each view is the part of the image it covered, and its finds (x1, y1, x2, y2,
     score). Books that enough views agree on come first. They then vouch for faint
     finds in line with them, which fill the gaps in a shelf or pile. Text counts
     in a box's favour; a weak box with no text and nothing in line is dropped.
+    `cuts` are the least scores, which depend on the detector.
     """
-    sure = 0.25
-    # One look has nothing to back it up, so it must be sure.
-    likely, faint = (0.12, 0.05) if len(views) > 1 else (sure, sure)
+    sure, likely, faint, alone = cuts
+    if len(views) == 1:  # one look has nothing to back it up
+        likely = faint = alone
     boxes = _merge_views(views)
     text = _lettered(boxes, lines)
     score = boxes[:, 4] + 0.05 * text
-    order = np.argsort(-score, kind="stable")
+    order = np.argsort(-boxes[:, 4], kind="stable")
     boxes, text, score = boxes[order], text[order], score[order]
-    # A box round two or more much smaller ones is a shelf or a pile, not a book.
+    # A box round two or more much smaller, likelier ones is a shelf or a pile. If
+    # it is the likelier, it is a cover, and they are parts of its picture.
     firm = boxes[score >= likely]
-    single = [((_common(b, firm) > 0.8 * _area(firm)) & (_area(firm) < 0.6 * _area(b))).sum() < 2 for b in boxes]
+    single = [((_common(b, firm) > 0.8 * _area(firm)) & (_area(firm) < 0.6 * _area(b))
+               & (firm[:, 4] > b[4])).sum() < 2 for b in boxes]
     kept: list[int] = []
 
     def free(i: int, most: float) -> bool:
@@ -504,6 +516,152 @@ def group_lines(lines: list[Line], boxes: list[tuple]) -> list[Region]:
     for r in regions:
         r.lines.sort(key=lambda l: (l.box[1], l.box[0]))
     return regions
+
+
+# ------------------------------------------------- artwork shared by a set
+
+def _title_rows(lines: list[Line]) -> list[np.ndarray]:
+    """Level rows of four or more small level titles, as on the spines of a set.
+    Each row holds one box per title, left to right."""
+    titles: list[tuple[np.ndarray, float]] = []  # box, height of one line
+    for line in sorted(lines, key=lambda l: l.box[0]):
+        if line.vertical or sum(c.isalnum() for c in line.text) < 2:
+            continue
+        box, high = np.array(line.box, float), line.box[3] - line.box[1]
+        for i, (other, height) in enumerate(titles):  # lines of one title are stacked
+            wide = sorted((box[2] - box[0], other[2] - other[0]))
+            if (min(box[2], other[2]) - max(box[0], other[0]) > 0.5 * wide[0] and wide[1] < 3 * wide[0]
+                    and max(box[1], other[1]) - min(box[3], other[3]) < 0.7 * min(high, height)
+                    and 0.6 < high / max(1e-6, height) < 1.7):
+                titles[i] = (np.r_[np.minimum(box[:2], other[:2]), np.maximum(box[2:], other[2:])], height)
+                break
+        else:
+            titles.append((box, high))
+    rows: list[list[tuple[np.ndarray, float]]] = []
+    for box, high in sorted(titles, key=lambda t: t[0][0]):
+        near = []
+        for row in rows:
+            last, height = row[-1]
+            step = (box[0] + box[2] - last[0] - last[2]) / 2
+            wide = max(box[2] - box[0], last[2] - last[0])
+            level = min(box[3], last[3]) - max(box[1], last[1])
+            if (box[0] > last[2] - 0.1 * wide and step < 4 * wide and 0.5 < high / max(1e-6, height) < 2
+                    and level > 0.5 * min(box[3] - box[1], last[3] - last[1])):
+                near.append((step, row))
+        if near:
+            min(near, key=lambda n: n[0])[1].append((box, high))
+        else:
+            rows.append([(box, high)])
+    return [np.array([box for box, _ in row]) for row in rows if len(row) >= 4]
+
+
+def _split_row(image: np.ndarray, titles: np.ndarray) -> list[tuple]:
+    """Boxes of the books in a row of titles, parted at the dark grooves that run
+    the height of the books between them. Empty if the grooves aren't clear."""
+    step = float(np.median(np.diff((titles[:, 0] + titles[:, 2]) / 2)))
+    if step < 12:
+        return []
+    zoom = 80 / step  # work with books about 80 pixels thick
+    left, top = max(0, int(titles[0, 0] - 1.5 * step)), max(0, int(titles[:, 1].min() - 9 * step))
+    part = image[top:int(titles[:, 3].max() + 9 * step), left:int(titles[-1, 2] + 1.5 * step)]
+    part = cv2.resize(part, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_AREA if zoom < 1 else cv2.INTER_LINEAR)
+    lab = cv2.GaussianBlur(cv2.cvtColor(part, cv2.COLOR_BGR2LAB).astype(np.float32), (0, 0), 1)
+    light, dark = lab[..., 0], np.zeros(lab.shape[:2], np.float32)
+    dark[:, 5:-5] = np.minimum(light[:, :-10], light[:, 10:]) - light[:, 5:-5] > 4
+    dark = cv2.dilate(dark, np.ones((1, 3)))
+    side = (np.abs(cv2.Sobel(lab, cv2.CV_32F, 1, 0, ksize=3)).max(2) > 16).astype(np.float32)
+    side = cv2.dilate(side, np.ones((1, 3)))
+    height, width = dark.shape
+    titles = (titles - [left, top, left, top]) * zoom
+    middles, head, foot = (titles[:, 0] + titles[:, 2]) / 2, int(titles[:, 1].min()), int(titles[:, 3].max())
+    level = (head + foot) / 2
+
+    def upright(marks: np.ndarray, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
+        """For each column (at the titles' level), the most of it marked between two
+        heights at any slight lean, and that lean."""
+        ys = np.arange(max(0, start), min(height, end))
+        most, lean = np.zeros(width), np.zeros(width)
+        for slope in sorted(np.arange(-5, 6) / 100, key=abs):  # lean only if it's clearly better
+            xs = np.round(np.arange(width) + slope * (ys - level)[:, None]).astype(int).clip(0, width - 1)
+            share = marks[ys[:, None], xs].mean(0)
+            better = share > most + 0.02
+            lean[better], most[better] = slope, share[better]
+        return most, lean
+
+    def between(share: np.ndarray) -> list[int]:
+        """The best column between each title and the next."""
+        gaps = [(max(0, int(a[2]) - 3), int(b[0]) + 4) for a, b in zip(titles, titles[1:])]
+        return [a + int(share[a:max(a + 1, b)].argmax()) for a, b in gaps]
+
+    # Titles may be at the foot of the books or at their head.
+    looks = [upright(dark, a, b) for a, b in ((head - 160, foot), (head, foot + 160))]
+    share, lean = max(looks, key=lambda l: np.median(l[0][between(l[0])]))
+    ys, y1, y2 = np.arange(height), head, foot
+    for _ in range(3):  # follow the grooves to their ends, then place them better
+        columns = [np.round(x + lean[x] * (ys - level)).astype(int).clip(0, width - 1) for x in between(share)]
+        lit = cv2.blur(np.mean([dark[ys, c] for c in columns], 0).reshape(-1, 1), (1, 5)).ravel() > 0.5
+        y1, y2 = head, foot
+        while y1 > 0 and lit[max(0, y1 - 12):y1].any():
+            y1 -= 1
+        while y2 < height and lit[y2:y2 + 12].any():
+            y2 += 1
+        y1, y2 = y1 + int(lit[y1:].argmax()), y2 - int(lit[:y2][::-1].argmax())
+        share, lean = upright(dark, y1, y2)
+    if y2 - y1 < 2 * 80 or (share[between(share)] > 0.6).mean() < 0.9:
+        return []
+
+    grooves: list[int] = []  # a title that wasn't read still leaves two of these
+    slack = 0.15 * (titles[:, 2] - titles[:, 0])
+    for x in np.argsort(-share, kind="stable"):
+        if share[x] <= 0.6:
+            break
+        if (middles[0] < x < middles[-1] and all(abs(x - g) > 20 for g in grooves)
+                and not ((titles[:, 0] + slack < x) & (x < titles[:, 2] - slack)).any()):
+            grooves.append(int(x))
+    grooves.sort()
+    if (np.diff(np.searchsorted(grooves, middles)) < 1).mean() > 0.1:
+        return []
+    # Titles are centred, which says roughly where the two outer books end.
+    edge, tilt = upright(side, y1, y2)
+    for middle, groove, at in ((middles[0], grooves[0], 0), (middles[-1], grooves[-1], len(grooves) + 1)):
+        guess = 2 * middle - groove
+        a, b = int(max(0, guess - 25)), int(min(width, guess + 26))
+        if b <= a:
+            return []
+        near = edge[a:b] - 0.01 * np.abs(np.arange(a, b) - guess)
+        x = a + int(near.argmax())
+        if edge[x] < 0.6:
+            x = int(np.clip(guess, 0, width - 1))
+            tilt[x] = 0
+        lean[x] = tilt[x]
+        grooves.insert(at, x)
+    xs = [left + (x + lean[x] * ((y1 + y2) / 2 - level)) / zoom for x in grooves]
+    return [(a, top + y1 / zoom, b, top + y2 / zoom) for a, b in zip(xs, xs[1:])]
+
+
+def split_sets(image: np.ndarray, lines: list[Line], boxes: list[tuple]) -> tuple[list[Line], list[tuple]]:
+    """Part sets whose artwork or lettering runs across their spines, which hides
+    where one book ends. Returns the lines that belong to single books, and the boxes."""
+    for titles in _title_rows(lines):
+        books = np.array(_split_row(image, titles)).reshape(-1, 4)
+        if not len(books):
+            continue
+        x1, y1, x2, y2 = books[0, 0], books[0, 1], books[-1, 2], books[0, 3]
+        across: dict[int, int] = {}  # line -> how many books' edges it runs over
+        for line in lines:
+            a, b, c, d = line.box
+            trim = 0.1 * (c - a)
+            if not line.vertical and y1 < (b + d) / 2 < y2:
+                across[id(line)] = int(((a + trim < books[1:, 0]) & (books[1:, 0] < c - trim)).sum())
+        old = np.array(boxes, float).reshape(-1, 4)
+        common = np.array([_common(book, old) for book in books]).reshape(len(books), -1)
+        found = (common > 0.5 * (_area(books)[:, None] + _area(old) - common)).any(1)
+        if max(across.values(), default=0) < 2 and found.mean() > 0.7:
+            continue  # nothing shared, and the detector managed
+        lines = [l for l in lines if not across.get(id(l))]
+        boxes = [q for q in boxes if not (x1 < (q[0] + q[2]) / 2 < x2 and y1 < (q[1] + q[3]) / 2 < y2)]
+        boxes += [tuple(book) for book in books.tolist()]
+    return lines, boxes
 
 
 # ---------------------------------------------------------- fitting outlines
@@ -669,7 +827,7 @@ class Reader:
             for x1, y1, x2, y2 in _tiles(image.shape, math.ceil(longest / part)):
                 found = self.detect(image[y1:y2, x1:x2]) + (x1, y1, x1, y1, 0)
                 views.append(((x1, y1, x2, y2), _whole(found, (x1, y1, x2, y2), image.shape)))
-        return combine_boxes(views, lines)
+        return combine_boxes(views, lines, self.detect.cuts)
 
     def __call__(self, image: np.ndarray, detail: bool = False) -> list[Region]:
         """`detail` also reads enlarged tiles: slower, but finds small spines."""
@@ -685,7 +843,7 @@ class Reader:
                     tile = cv2.resize(tile, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC)
                 lines += self._read(tile, x1, y1, zoom)
         lines = merge_lines(lines)
-        regions = group_lines(lines, self._find(image, detail, lines))
+        regions = group_lines(*split_sets(image, lines, self._find(image, detail, lines)))
         fit_outlines(image, regions)
         for code, box in self._isbns(image):
             cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2

@@ -55,7 +55,7 @@ camera permission for your terminal or editor.
 
 ## How it works
 
-1. YOLOX finds books, and RapidOCR reads text at any angle, including upright
+1. YOLOX, tuned on hand-marked shelves, finds books, and RapidOCR reads text at any angle, including upright
    letters stacked down a spine.
 2. Text is grouped into one set per book, including leaning spines.
 3. Open Library is searched, and a result counts only if its title and author
@@ -68,7 +68,9 @@ camera permission for your terminal or editor.
    are looked for at four scales (five in photos of about 3900 pixels or more), and an outline is kept only if enough of the views that could see
    that book agree on it. Outlines round several books, or part of one, are dropped. Faint finds
    count if they line up with books already found on the same shelf or pile, and weak ones with
-   no text that stand alone are dropped.
+   no text that stand alone are dropped. A whole cover wins over less likely pieces of its picture.
+   When artwork or lettering runs across a whole set, a level row of small titles shows where its books
+   are, and they are parted at the dark grooves between them; the shared lettering is left out.
    Outlines are then fitted: neighbours share one boundary, spine ends and all four sides of a cover
    move to the nearest clear edge, and spines lean as their lettering does.
 6. Books still not found are looked up on Hardcover, if set up, and matched just as strictly. These
@@ -124,7 +126,7 @@ Open Library couldn't match is sent there too.
 
 ## Checking the outlines
 
-`outlines/truth.json` holds the 438 books marked by hand in five photos in `toScan`, plus areas too
+`outlines/truth.json` holds the 555 books marked by hand in seven photos in `toScan`, plus areas too
 cluttered to mark. After changing how books are found, compare the scores:
 
     .venv/bin/python score_outlines.py          # books found, missed, falsely and tightly outlined
@@ -132,5 +134,23 @@ cluttered to mark. After changing how books are found, compare the scores:
 
 It works offline and leaves out photos that have been moved; copies in `outlines/` are used too. To add a photo,
 add its name to the file with boxes as `[left, top, right, bottom]` in pixels.
+
+### Training the detector
+
+`book_detector.onnx` is the general YOLOX-s detector tuned on the marked photos. If it is missing, the general
+one is downloaded and used instead; it finds fewer books. To tune it again after marking more photos:
+
+    .venv/bin/python training/crops.py CROPS_DIR                      # makes training pictures, about 2 GB
+    python3 training/train.py CROPS_DIR book_detector.onnx            # needs TensorFlow; 10 to 20 minutes
+
+`CROPS_DIR` can be any folder, and can be deleted afterwards. Scores on photos the detector was trained on
+are flattering. For a fair test, leave a bookcase out, with every photo of it, and score only that:
+
+    .venv/bin/python training/crops.py CROPS_DIR -w timewheel
+    python3 training/train.py CROPS_DIR test.onnx
+    .venv/bin/python score_outlines.py -m test.onnx timewheel
+
+Tested that way, bookcase by bookcase, the tuned detector finds 490 of the 555 books with 43 false outlines;
+the general one finds 466 with 45. The least scores a find needs (`TRAINED_CUTS`) were chosen on the same photos.
 
 Tests: `.venv/bin/python -m unittest`

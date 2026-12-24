@@ -57,12 +57,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Score book outlines against hand-marked photos.")
     parser.add_argument("-a", "--annotate", type=Path, metavar="DIR",
                         help="draw found books green, missed ones red and false outlines orange")
+    parser.add_argument("-m", "--model", type=Path, help="detector to test instead of book_detector.onnx")
+    parser.add_argument("photos", nargs="*", metavar="NAME", help="only photos whose names start with this")
     args = parser.parse_args()
 
+    import bookspotter
     from bookspotter import Reader, load_image
+    if args.model:
+        if not args.model.exists():
+            parser.error(f"{args.model} not found")
+        bookspotter.TRAINED_MODEL = args.model
     reader, results, total = Reader(), [], 0
     print(f"{'photo':<14}{'books':>6}{'found':>7}{'':>7}{'missed':>8}{'false':>7}{'correct':>9}{'tight':>7}{'fit':>7}")
     for name, marks in json.loads(TRUTH.read_text()).items():
+        if args.photos and not name.startswith(tuple(args.photos)):
+            continue
         path = next((p for p in (HERE / "outlines" / name, HERE / "toScan" / name) if p.exists()), None)
         if path is None:
             print(f"{name}: photo not found, skipped")

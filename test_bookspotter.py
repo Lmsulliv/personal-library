@@ -12,7 +12,7 @@ from unittest import mock
 import cv2
 import numpy as np
 
-from bookspotter import (App, Hardcover, Line, LookupFailed, Memory, OpenLibrary, Reader, Region, Results, SavedLookups, SecondLook, small_photo, alike, colours, combine_boxes, fit_outlines, group_lines, join_letters, likeness, merge_lines, score_match,
+from bookspotter import (GENERAL_CUTS, TRAINED_CUTS, App, BookDetector, Hardcover, Line, LookupFailed, Memory, OpenLibrary, Reader, Region, Results, SavedLookups, SecondLook, small_photo, alike, colours, combine_boxes, fit_outlines, group_lines, join_letters, likeness, merge_lines, score_match, split_sets,
                          valid_isbn)
 
 
@@ -114,8 +114,19 @@ class CombiningBoxes(unittest.TestCase):
 
     def test_box_round_several_books_is_dropped(self):
         spines = [(x, 100, x + 40, 400, 0.5) for x in (100, 140, 180)]
-        self.assertEqual(self.combine((self.PHOTO, [(95, 95, 225, 405, 0.9), *spines])),
+        self.assertEqual(self.combine((self.PHOTO, [(95, 95, 225, 405, 0.4), *spines])),
                          [s[:4] for s in spines])
+
+    def test_cover_wins_over_less_likely_pieces_of_its_picture(self):
+        pieces = [(x, 110, x + 60, 380, 0.4) for x in (110, 200, 300)]
+        title = line("YUMI", 115, 150, 50, 20)  # text in a piece doesn't put it first
+        self.assertEqual(self.combine((self.PHOTO, [(100, 100, 400, 550, 0.42), *pieces]), lines=[title]),
+                         [(100, 100, 400, 550)])
+
+    def test_least_scores_depend_on_the_detector(self):
+        found = np.array([(100, 100, 140, 400, 0.3)], float)
+        self.assertEqual(len(combine_boxes([(self.PHOTO, found)], [], GENERAL_CUTS)), 1)
+        self.assertEqual(len(combine_boxes([(self.PHOTO, found)], [], TRAINED_CUTS)), 0)
 
     def test_find_that_other_views_missed_needs_to_be_strong(self):
         tiles = [((0, 0, 500, 500), []), ((0, 0, 400, 500), [])]
@@ -166,10 +177,24 @@ class CombiningBoxes(unittest.TestCase):
         self.assertEqual(self.combine((self.PHOTO, [])), [])
 
 
+class ChoosingTheDetector(unittest.TestCase):
+    def load(self, trained: Path):
+        with (mock.patch("onnxruntime.InferenceSession") as session, mock.patch("bookspotter.TRAINED_MODEL", trained),
+              mock.patch.object(BookDetector, "_general_model", return_value=Path("general.onnx"))):
+            return BookDetector().cuts, session.call_args[0][0]
+
+    def test_trained_detector_is_used_if_it_is_there(self):
+        self.assertEqual(self.load(Path(__file__)), (TRAINED_CUTS, __file__))
+
+    def test_general_detector_is_the_fallback(self):
+        self.assertEqual(self.load(Path("missing.onnx")), (GENERAL_CUTS, "general.onnx"))
+
+
 class Scales(unittest.TestCase):
     def tiles(self, height, width, detail=True):
         reader, sizes = Reader.__new__(Reader), []
-        reader.detect = lambda tile: sizes.append(max(tile.shape[:2])) or np.zeros((0, 5))
+        look = lambda tile: sizes.append(max(tile.shape[:2])) or np.zeros((0, 5))
+        reader.detect = mock.Mock(side_effect=look, cuts=GENERAL_CUTS)
         reader._find(np.zeros((height, width, 3), np.uint8), detail, [])
         return set(sizes)
 
@@ -177,6 +202,39 @@ class Scales(unittest.TestCase):
         self.assertEqual(self.tiles(4032, 3024), {4032, 2016, 1344, 1008, 672})
         self.assertEqual(self.tiles(1200, 900), {1200, 600, 400, 300})
         self.assertEqual(self.tiles(4032, 3024, detail=False), {4032})
+
+
+class SharedArtwork(unittest.TestCase):
+    """A set of six books, x = 100 to 580, whose lettering runs across them."""
+
+    def setUp(self):
+        rng = np.random.default_rng(1)
+        self.image = np.full((600, 700, 3), 30, np.uint8)
+        self.image[100:500, 100:580] = cv2.resize(rng.integers(90, 250, (10, 12, 3), np.uint8), (480, 400))
+        for x in range(180, 580, 80):
+            self.image[100:500, x - 1:x + 2] = 10
+        self.titles = [line(f"TITLE {i}", 110 + 80 * i, 470, 60, 15) for i in range(6)]
+        self.across = line("THE GREAT SAGA", 140, 200, 400, 80)
+
+    def test_set_is_parted_at_its_grooves(self):
+        lines, boxes = split_sets(self.image, self.titles + [self.across], [(90, 90, 590, 510)])
+        self.assertEqual(lines, self.titles)  # shared lettering is on no single book
+        want = [(100 + 80 * i, 100, 180 + 80 * i, 500) for i in range(6)]
+        np.testing.assert_allclose(sorted(boxes), want, atol=5)
+
+    def test_title_that_was_not_read_still_leaves_its_book(self):
+        titles = self.titles[:2] + self.titles[3:]
+        _, boxes = split_sets(self.image, titles + [self.across], [])
+        self.assertEqual(len(boxes), 6)
+
+    def test_books_already_found_are_left_alone(self):
+        found = [(98 + 80 * i, 105, 181 + 80 * i, 495) for i in range(6)]
+        self.assertEqual(split_sets(self.image, self.titles, found), (self.titles, found))
+
+    def test_no_grooves_no_split(self):
+        image = np.full_like(self.image, 200)
+        lines = self.titles + [self.across]
+        self.assertEqual(split_sets(image, lines, [(90, 90, 590, 510)]), (lines, [(90, 90, 590, 510)]))
 
 
 class FittingOutlines(unittest.TestCase):
