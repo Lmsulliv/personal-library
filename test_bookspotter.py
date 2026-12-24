@@ -9,9 +9,10 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+import cv2
 import numpy as np
 
-from bookspotter import (App, Hardcover, Line, LookupFailed, Memory, OpenLibrary, Region, Results, SavedLookups, SecondLook, small_photo, alike, colours, combine_boxes, group_lines, join_letters, likeness, merge_lines, score_match,
+from bookspotter import (App, Hardcover, Line, LookupFailed, Memory, OpenLibrary, Reader, Region, Results, SavedLookups, SecondLook, small_photo, alike, colours, combine_boxes, fit_outlines, group_lines, join_letters, likeness, merge_lines, score_match,
                          valid_isbn)
 
 
@@ -99,9 +100,13 @@ class Grouping(unittest.TestCase):
 class CombiningBoxes(unittest.TestCase):
     PHOTO = (0, 0, 1000, 1000)
 
-    def combine(self, *views):
+    def combine(self, *views, lines=()):
         return [tuple(round(v) for v in b) for b in
-                combine_boxes([(view, np.array(finds, float).reshape(-1, 5)) for view, finds in views])]
+                combine_boxes([(view, np.array(finds, float).reshape(-1, 5)) for view, finds in views], lines)]
+
+    def twice(self, *finds, lines=()):
+        """What is kept when two views agree on everything."""
+        return sorted(self.combine((self.PHOTO, finds), (self.PHOTO, finds), lines=lines))
 
     def test_views_of_one_book_are_averaged_towards_the_surest(self):
         got = self.combine((self.PHOTO, [(100, 100, 140, 400, 0.2)]), ((0, 0, 500, 500), [(104, 100, 144, 400, 0.6)]))
@@ -115,7 +120,7 @@ class CombiningBoxes(unittest.TestCase):
     def test_find_that_other_views_missed_needs_to_be_strong(self):
         tiles = [((0, 0, 500, 500), []), ((0, 0, 400, 500), [])]
         self.assertEqual(self.combine((self.PHOTO, [(100, 100, 140, 400, 0.3)]), *tiles), [])
-        self.assertEqual(len(self.combine((self.PHOTO, [(100, 100, 140, 400, 0.6)]), *tiles)), 1)
+        self.assertEqual(len(self.combine((self.PHOTO, [(100, 100, 140, 400, 0.9)]), *tiles)), 1)
 
     def test_views_that_could_not_see_the_book_do_not_count_against_it(self):
         elsewhere = [((500, 0, 1000, 500), []), ((0, 500, 500, 1000), [])]
@@ -129,8 +134,90 @@ class CombiningBoxes(unittest.TestCase):
         self.assertEqual(self.combine((self.PHOTO, [(100, 100, 140, 400, 0.8), (102, 250, 138, 400, 0.4)])),
                          [(100, 100, 140, 400)])
 
+    def test_books_in_a_row_vouch_for_faint_ones_between_and_beyond(self):
+        row = [(100, 100, 140, 400, 0.6), (140, 110, 180, 402, 0.06), (180, 100, 220, 401, 0.06)]
+        self.assertEqual(self.twice(*row), [b[:4] for b in row])
+
+    def test_books_in_a_pile_vouch_for_faint_ones(self):
+        pile = [(100, 100, 400, 140, 0.6), (102, 140, 380, 175, 0.06)]
+        self.assertEqual(self.twice(*pile), [b[:4] for b in pile])
+
+    def test_faint_finds_out_of_line_are_dropped(self):
+        book = (100, 100, 140, 400, 0.6)
+        for other in ((140, 180, 180, 480, 0.06),   # stands lower than the shelf
+                      (300, 100, 340, 400, 0.06),   # too far away
+                      (140, 300, 180, 400, 0.06)):  # much shorter
+            self.assertEqual(self.twice(book, other), [book[:4]])
+
+    def test_faint_finds_cannot_vouch_for_each_other(self):
+        self.assertEqual(self.twice(*[(x, 100, x + 20, 200, 0.08) for x in range(100, 200, 20)]), [])  # a wall vent
+
+    def test_faint_find_does_not_push_out_a_book(self):
+        row = [(100, 100, 140, 400, 0.6), (140, 100, 200, 400, 0.4)]
+        self.assertEqual(self.twice(*row, (125, 100, 165, 400, 0.11)), [b[:4] for b in row])
+
+    def test_weak_box_on_its_own_needs_text(self):
+        box = (100, 100, 140, 400, 0.15)
+        self.assertEqual(self.twice(box), [])
+        self.assertEqual(self.twice(box, lines=[line("DUNE", 105, 150, 30, 120)]), [box[:4]])
+        self.assertEqual(self.twice(box, lines=[line("DUNE", 60, 150, 120, 30)]), [])  # runs off the box
+
     def test_nothing_found(self):
         self.assertEqual(self.combine((self.PHOTO, [])), [])
+
+
+class Scales(unittest.TestCase):
+    def tiles(self, height, width, detail=True):
+        reader, sizes = Reader.__new__(Reader), []
+        reader.detect = lambda tile: sizes.append(max(tile.shape[:2])) or np.zeros((0, 5))
+        reader._find(np.zeros((height, width, 3), np.uint8), detail, [])
+        return set(sizes)
+
+    def test_finest_tiles_are_only_for_photos_with_the_detail(self):
+        self.assertEqual(self.tiles(4032, 3024), {4032, 2016, 1344, 1008, 672})
+        self.assertEqual(self.tiles(1200, 900), {1200, 600, 400, 300})
+        self.assertEqual(self.tiles(4032, 3024, detail=False), {4032})
+
+
+class FittingOutlines(unittest.TestCase):
+    def fit(self, image, *regions):
+        fit_outlines(image, list(regions))
+        return regions
+
+    def close(self, got, want, within):
+        np.testing.assert_allclose(np.array(got, float), np.array(want, float), atol=within)
+
+    def test_cut_off_tilted_cover_is_followed_on_all_sides(self):
+        book = np.array([(100, 110), (398, 100), (410, 540), (112, 550)])
+        image = np.full((700, 550, 3), 200, np.uint8)
+        cv2.fillPoly(image, [book], (60, 40, 30))
+        region, = self.fit(image, Region((95, 95, 415, 500)))  # misses the bottom
+        self.close(region.corners, book, 5)
+        self.close(region.box, (100, 100, 410, 550), 5)
+
+    def test_neighbours_share_a_boundary(self):
+        image = np.full((500, 300, 3), 128, np.uint8)
+        a, b = self.fit(image, Region((50, 50, 104, 400)), Region((96, 60, 150, 400)))
+        self.assertEqual((a.box[2], b.box[0]), (100, 100))
+        self.close(a.box, (50, 50, 100, 400), 0.01)  # nothing to snap to elsewhere
+
+    def test_spine_end_moves_to_the_edge_but_not_to_the_shelf(self):
+        image = np.full((600, 300, 3), 200, np.uint8)
+        image[100:500, 50:100] = 40
+        image[40:44] = 0  # a shelf above
+        region, = self.fit(image, Region((50, 110, 100, 495)))
+        self.close(region.box, (50, 100, 100, 500), 3)
+
+    def test_spine_leans_with_its_text(self):
+        image = np.full((500, 300, 3), 128, np.uint8)
+        text = leaning("BEYONDERS", 110, 100, 200, 25, 80)
+        region, = self.fit(image, Region((80, 50, 140, 400), [text]))
+        (top, _), (bottom, _) = region.corners[0], region.corners[3]
+        self.close(bottom - top, -350 / math.tan(math.radians(100)), 1)
+        self.close(region.box, (80, 50, 140, 400), 0.01)
+
+    def test_no_regions(self):
+        self.fit(np.zeros((50, 50, 3), np.uint8))
 
 
 class Matching(unittest.TestCase):

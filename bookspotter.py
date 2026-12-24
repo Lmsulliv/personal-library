@@ -96,6 +96,7 @@ class Region:
     isbn: str | None = None
     parent: Region | None = None  # set when split out of a larger region
     look: np.ndarray | None = None  # colour signature, see colours()
+    corners: np.ndarray | None = None  # outline as four points, when more exact than the box
 
     @property
     def text(self) -> str:
@@ -127,7 +128,7 @@ class BookDetector:
     """YOLOX-s, COCO weights, filtered to the 'book' class."""
     SIZE = 640
 
-    def __init__(self, min_score: float = 0.1):
+    def __init__(self, min_score: float = 0.05):
         """Weak finds are kept: combine_boxes() decides, once every view is in."""
         import onnxruntime as ort
         self.min_score = min_score
@@ -329,22 +330,25 @@ def _whole(found: np.ndarray, tile: tuple, shape: tuple) -> np.ndarray:
                  & ((found[:, 2] < x2 - 3) | (x2 == w)) & ((found[:, 3] < y2 - 3) | (y2 == h))]
 
 
-def combine_boxes(views: list[tuple[tuple, np.ndarray]]) -> list[tuple]:
-    """Settle on one box per book from several looks at the same image.
+def _area(b: np.ndarray) -> np.ndarray:
+    return (b[..., 2] - b[..., 0]) * (b[..., 3] - b[..., 1])
 
-    Each view is the part of the image it covered, and its finds (x1, y1, x2, y2,
-    score). A book should be found by most views that had it whole, so finds are
-    averaged and scored across those views rather than trusting any single one.
-    """
-    area = lambda b: (b[..., 2] - b[..., 0]) * (b[..., 3] - b[..., 1])
-    shared = lambda a, b: np.clip(np.minimum(a[2:4], b[:, 2:4]) - np.maximum(a[:2], b[:, :2]), 0, None).prod(1)
+
+def _common(box: np.ndarray, boxes: np.ndarray) -> np.ndarray:
+    """Area that a box has in common with each of the others."""
+    return np.clip(np.minimum(box[2:4], boxes[:, 2:4]) - np.maximum(box[:2], boxes[:, :2]), 0, None).prod(1)
+
+
+def _merge_views(views: list[tuple[tuple, np.ndarray]]) -> np.ndarray:
+    """Average the finds of each book over the views, and score it by how many
+    of the views that had it whole found it, and how surely."""
     seen = np.array([v for v, _ in views], float)
     finds = np.concatenate([np.column_stack([f, np.full(len(f), i)]) for i, (_, f) in enumerate(views)])
     finds = finds[np.argsort(-finds[:, 4], kind="stable")]
     merged = []
     while len(finds):
-        common = shared(finds[0], finds)
-        same = common / np.maximum(1e-6, area(finds[0]) + area(finds) - common) > 0.5
+        common = _common(finds[0], finds)
+        same = common / np.maximum(1e-6, _area(finds[0]) + _area(finds) - common) > 0.5
         same[0] = True
         group, finds = finds[same], finds[~same]
         # A tile that held only part of the book would pull the average inwards.
@@ -357,16 +361,79 @@ def combine_boxes(views: list[tuple[tuple, np.ndarray]]) -> list[tuple]:
             best.setdefault(int(find[5]), float(find[4]))  # strongest first
         able = int(((seen[:, :2] <= box[:2] + 2) & (seen[:, 2:] >= box[2:] - 2)).all(1).sum())
         merged.append((*box.tolist(), sum(best.values()) / max(able, len(best))))
-    # One look has nothing to back it up, so it must be surer.
-    least = 0.12 if len(views) > 1 else 0.25
-    boxes = np.array(sorted((m for m in merged if m[4] >= least), key=lambda m: -m[4])).reshape(-1, 5)
-    # A box round two or more much smaller ones is a shelf or a stack, not a book.
-    single = [((shared(b, boxes) > 0.8 * area(boxes)) & (area(boxes) < 0.6 * area(b))).sum() < 2 for b in boxes]
-    kept: list[np.ndarray] = []
-    for box in boxes[np.array(single, bool)]:
-        if not kept or (shared(box, np.array(kept)) <= 0.5 * np.minimum(area(box), area(np.array(kept)))).all():
-            kept.append(box)
-    return [tuple(b[:4].tolist()) for b in kept]
+    return np.array(merged).reshape(-1, 5)
+
+
+def _lettered(boxes: np.ndarray, lines: list[Line]) -> np.ndarray:
+    """Which boxes hold a line of text running the way it would on a book."""
+    w, h = boxes[:, 2] - boxes[:, 0], boxes[:, 3] - boxes[:, 1]
+    cover = np.maximum(w, h) < 1.5 * np.minimum(w, h)
+    found = np.zeros(len(boxes), bool)
+    for line in lines:
+        if sum(c.isalnum() for c in line.text) >= 3:
+            quad = np.array(line.box)
+            found |= ((_common(quad, boxes) > 0.75 * _area(quad)) & (cover | ((h > w) == line.vertical))
+                      & (line.size > 0.15 * np.minimum(w, h)))
+    return found
+
+
+def _in_line(box: np.ndarray, others: np.ndarray) -> bool:
+    """Whether a spine stands beside one of the others on the same shelf, or lies
+    above or below one in the same pile: close by, similar in length, ends level."""
+    w, h = box[2] - box[0], box[3] - box[1]
+    if not len(others) or max(w, h) < 1.5 * min(w, h):
+        return False
+    across, along = (1, 0) if w > h else (0, 1)
+    thick, length = min(w, h), max(w, h)
+    thicks = others[:, across + 2] - others[:, across]
+    lengths = others[:, along + 2] - others[:, along]
+    uneven = np.abs(others[:, along + 2] - box[along + 2])
+    if w > h:  # piles may be level at either end, but shelves only at the foot
+        uneven = np.minimum(uneven, np.abs(others[:, along] - box[along]))
+    gap = np.maximum(box[across] - others[:, across + 2], others[:, across] - box[across + 2])
+    return bool(((lengths > 1.5 * thicks) & (lengths > 0.7 * length) & (length > 0.7 * lengths)
+                 & (uneven < 0.08 * length) & (gap > -0.5 * np.minimum(thick, thicks))
+                 & (gap < np.maximum(thick, thicks))).any())
+
+
+def combine_boxes(views: list[tuple[tuple, np.ndarray]], lines: list[Line] = ()) -> list[tuple]:
+    """Settle on one box per book from several looks at the same image.
+
+    Each view is the part of the image it covered, and its finds (x1, y1, x2, y2,
+    score). Books that enough views agree on come first. They then vouch for faint
+    finds in line with them, which fill the gaps in a shelf or pile. Text counts
+    in a box's favour; a weak box with no text and nothing in line is dropped.
+    """
+    sure = 0.25
+    # One look has nothing to back it up, so it must be sure.
+    likely, faint = (0.12, 0.05) if len(views) > 1 else (sure, sure)
+    boxes = _merge_views(views)
+    text = _lettered(boxes, lines)
+    score = boxes[:, 4] + 0.05 * text
+    order = np.argsort(-score, kind="stable")
+    boxes, text, score = boxes[order], text[order], score[order]
+    # A box round two or more much smaller ones is a shelf or a pile, not a book.
+    firm = boxes[score >= likely]
+    single = [((_common(b, firm) > 0.8 * _area(firm)) & (_area(firm) < 0.6 * _area(b))).sum() < 2 for b in boxes]
+    kept: list[int] = []
+
+    def free(i: int, most: float) -> bool:
+        others = boxes[kept]
+        return bool((_common(boxes[i], others) <= most * np.minimum(_area(boxes[i]), _area(others))).all())
+
+    for i in range(len(boxes)):
+        if score[i] >= likely and single[i] and free(i, 0.5):
+            kept.append(i)
+    grew = True
+    while grew:  # each book added can vouch for the next one along
+        grew = False
+        for i in range(len(boxes)):
+            if (i not in kept and single[i] and score[i] >= faint and free(i, 0.4)
+                    and _in_line(boxes[i], boxes[kept])):
+                kept.append(i)
+                grew = True
+    return [tuple(boxes[i, :4].tolist()) for i in kept
+            if text[i] or boxes[i, 4] >= sure or _in_line(boxes[i], boxes[[k for k in kept if k != i]])]
 
 
 def _adopt(loose: list[Line], regions: list[Region]) -> list[Line]:
@@ -439,6 +506,128 @@ def group_lines(lines: list[Line], boxes: list[tuple]) -> list[Region]:
     return regions
 
 
+# ---------------------------------------------------------- fitting outlines
+
+def _neighbours_meet(boxes: np.ndarray) -> set[tuple[int, int]]:
+    """Give books side by side, or piled up, one boundary halfway between their
+    boxes, which tend to spill over. Edits `boxes`; returns the (book, side) pairs moved."""
+    old, met = boxes.copy(), set()
+    for across, along in ((0, 1), (1, 0)):
+        thick, length = old[:, across + 2] - old[:, across], old[:, along + 2] - old[:, along]
+        middle, spine = old[:, across] + thick / 2, length > 1.5 * thick
+        before: dict[int, int] = {}  # each book -> the one just before it
+        for i in np.flatnonzero(spine):
+            level = np.minimum(old[i, along + 2], old[:, along + 2]) - np.maximum(old[i, along], old[:, along])
+            gap, least = old[:, across] - old[i, across + 2], np.minimum(thick[i], thick)
+            after = np.flatnonzero(spine & (middle > middle[i]) & (level > 0.6 * np.minimum(length[i], length))
+                                   & (np.abs(gap + 0.15 * least) < 0.45 * least))
+            if len(after):
+                j = int(after[middle[after].argmin()])
+                if j not in before or middle[before[j]] < middle[i]:
+                    before[j] = int(i)
+        for j, i in before.items():
+            boxes[i, across + 2] = boxes[j, across] = (old[i, across + 2] + old[j, across]) / 2
+            met |= {(i, across + 2), (j, across)}
+    return met
+
+
+def _edge(strength: np.ndarray, at: float, outward: int, reach: int, tilt: int) -> tuple[float, float, float]:
+    """The straightest long edge near column `at` of a square patch, preferring close
+    ones: how much of it is there (0..1), and its column at the top and bottom."""
+    size = len(strength)
+    rows = np.arange(int(0.2 * size), int(0.8 * size))
+    down = (rows - rows[0]) / (len(rows) - 1) - 0.5
+    near = np.maximum(strength, np.maximum(np.roll(strength, 1, 1), np.roll(strength, -1, 1)))[rows]
+    best = (-math.inf, 0.0, at, at)
+    for shift in range(-reach * 2 // 3, reach + 1):  # may move further out than in
+        for lean in range(-tilt, tilt + 1, 2):
+            columns = np.clip(np.round(at + outward * shift + lean * down).astype(int), 0, size - 1)
+            found = float(near[np.arange(len(rows)), columns].mean())
+            value = found - 0.25 * abs(shift) / reach - 0.02 * abs(lean) / max(1, tilt)
+            if value > best[0]:
+                slope = lean / (len(rows) - 1)
+                top = at + outward * shift - lean / 2 - slope * rows[0]
+                best = (value, found, top, top + slope * (size - 1))
+    return best[1:]
+
+
+def _snap(image: np.ndarray, box: np.ndarray, cover: bool) -> np.ndarray:
+    """Four corners for a book: a cover's sides, or a spine's ends, moved to the
+    nearest long straight edge. Sides without a clear edge stay put."""
+    book, margin = 192, 35  # pixels in the patch that is searched
+    size = book + 2 * margin
+    x1, y1, x2, y2 = box
+    sx, sy = (x2 - x1) / book, (y2 - y1) / book
+    left, top = x1 - margin * sx, y1 - margin * sy
+    x0, y0 = max(0, int(left) - 8), max(0, int(top) - 8)
+    part = image[y0:int(y2 + margin * sy) + 9, x0:int(x2 + margin * sx) + 9]
+    if max(sx, sy) > 2:  # smooth before shrinking
+        part = cv2.GaussianBlur(part, (0, 0), sigmaX=max(0.1, sx / 2.5), sigmaY=max(0.1, sy / 2.5))
+    patch = cv2.warpAffine(part, np.array([[sx, 0, left - x0], [0, sy, top - y0]]), (size, size),
+                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+    lab = cv2.GaussianBlur(cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).astype(np.float32), (3, 3), 0)
+    lines = []  # left, right, top, bottom
+    for dx, dy, wanted in ((1, 0, cover or sy < sx), (0, 1, cover or sy >= sx)):
+        change = np.abs(cv2.Sobel(lab, cv2.CV_32F, dx, dy, ksize=3)).max(2)
+        # Mostly how much of an edge is there, with a little for how strong it is.
+        change = (0.8 * np.minimum(change / max(12.0, float(np.percentile(change, 90))), 1)
+                  + 0.2 * change / max(12.0, float(change.max())))
+        for at, outward in ((margin, -1), (margin + book, 1)):
+            # A spine's end is searched for less far, or the shelf's own edge is found.
+            reach, tilt = (24, 10) if cover else (12, 2)
+            found, start, end = _edge(change if dx else change.T, at, outward, reach, tilt)
+            lines.append((start, end) if wanted and found > 0.5 else (float(at), float(at)))
+    corners = []
+    for side, end in ((0, 2), (1, 2), (1, 3), (0, 3)):  # clockwise from the top left
+        (a, a2), (b, b2) = lines[side], lines[end]
+        m, n = (a2 - a) / (size - 1), (b2 - b) / (size - 1)
+        x = (a + m * b) / (1 - m * n)
+        corners.append((left + sx * x, top + sy * (b + n * x)))
+    return np.array(corners)
+
+
+def fit_outlines(image: np.ndarray, regions: list[Region]) -> None:
+    """Tighten each region's box to its book, and set its corners."""
+    if not regions:
+        return
+    boxes = np.array([r.box for r in regions], float)
+    met = _neighbours_meet(boxes)
+    h, w = image.shape[:2]
+    for i, region in enumerate(regions):
+        box = boxes[i]
+        wide, tall = box[2:] - box[:2]
+        if min(wide, tall) < 4:
+            continue
+        cover = max(wide, tall) < 1.7 * min(wide, tall) and not any((i, side) in met for side in range(4))
+        corners = _snap(image, box, cover)
+        if not cover:
+            # Ends are close to level; spines lean as their lettering does.
+            x1, x2 = corners[[0, 3], 0].mean(), corners[[1, 2], 0].mean()
+            y1, y2 = corners[:2, 1].mean(), corners[2:, 1].mean()
+            corners = np.array([(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
+        new = np.r_[corners.min(0), corners.max(0)].clip(0, (w, h, w, h))
+        if (new[2:] - new[:2] < 0.7 * (box[2:] - box[:2])).any():
+            continue
+        if not cover:
+            corners = _lean(corners, region.lines, tall > wide)
+        region.box, region.corners = tuple(new.tolist()), corners.clip(0, (w, h))
+
+
+def _lean(corners: np.ndarray, lines: list[Line], upright: bool) -> np.ndarray:
+    """Tilt a spine's long sides to match its longest line of text."""
+    along, across = (1, 0) if upright else (0, 1)
+    lines = [l for l in lines if l.vertical == upright and len(l.text) >= 5]
+    if not lines:
+        return corners
+    longest = max(lines, key=lambda l: l.box[along + 2] - l.box[along])
+    slope = longest.direction[across] / longest.direction[along]
+    if not 0.07 < abs(slope) < 0.4:  # smaller slopes are often misreadings
+        return corners
+    corners = corners.copy()
+    corners[:, across] += slope * (corners[:, along] - corners[:, along].mean())
+    return corners
+
+
 # ------------------------------------------------------------------- reading
 
 def valid_isbn(code: str) -> bool:
@@ -468,15 +657,19 @@ class Reader:
                     lines.append((Line.from_quad(text.strip(), np.asarray(quad, float) / zoom + (x0, y0)), score))
         return lines + [(line, 0.98) for line in join_letters(letters)]  # fuller than a clipped reading
 
-    def _find(self, image: np.ndarray, detail: bool) -> list[tuple]:
+    def _find(self, image: np.ndarray, detail: bool, lines: list[Line]) -> list[tuple]:
         """Boxes round books. `detail` looks at several scales, as a spine that is
         lost in the whole photo can be plain in a tile, and a cover the reverse."""
         views = []
-        for part in (1, 2, 3, 4) if detail else (1,):
-            for x1, y1, x2, y2 in _tiles(image.shape, math.ceil(max(image.shape[:2]) / part)):
+        longest = max(image.shape[:2])
+        parts = [1, 2, 3, 4] if detail else [1]
+        if detail and longest / 6 >= BookDetector.SIZE:  # smaller tiles would only be blown up
+            parts.append(6)
+        for part in parts:
+            for x1, y1, x2, y2 in _tiles(image.shape, math.ceil(longest / part)):
                 found = self.detect(image[y1:y2, x1:x2]) + (x1, y1, x1, y1, 0)
                 views.append(((x1, y1, x2, y2), _whole(found, (x1, y1, x2, y2), image.shape)))
-        return combine_boxes(views)
+        return combine_boxes(views, lines)
 
     def __call__(self, image: np.ndarray, detail: bool = False) -> list[Region]:
         """`detail` also reads enlarged tiles: slower, but finds small spines."""
@@ -491,8 +684,9 @@ class Reader:
                 if zoom > 1:
                     tile = cv2.resize(tile, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC)
                 lines += self._read(tile, x1, y1, zoom)
-        boxes = self._find(image, detail)
-        regions = group_lines(merge_lines(lines), boxes)
+        lines = merge_lines(lines)
+        regions = group_lines(lines, self._find(image, detail, lines))
+        fit_outlines(image, regions)
         for code, box in self._isbns(image):
             cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
             holder = next((r for r in regions if r.isbn is None and r.box[0] <= cx <= r.box[2]
@@ -507,7 +701,9 @@ class Reader:
 
     def zoom(self, image: np.ndarray, box: tuple) -> list[str]:
         """Read one spine again, much enlarged, a slice at a time."""
-        x1, y1, x2, y2 = (max(0, int(v)) for v in box)
+        x1, y1, x2, y2 = box
+        slack = 0.06 * min(x2 - x1, y2 - y1)  # outlines are tight; don't clip letters
+        x1, y1, x2, y2 = (max(0, int(v)) for v in (x1 - slack, y1 - slack, x2 + slack, y2 + slack))
         spine = image[y1:y2, x1:x2]
         h, w = spine.shape[:2]
         if h < 20 or w < 8:
@@ -1768,7 +1964,10 @@ def annotate(image: np.ndarray, found: list[tuple[Region, Book | None]]) -> np.n
     for region, book in sorted(found, key=lambda f: f[1] is not None):
         x1, y1, x2, y2 = map(int, region.box)
         colour = (150, 150, 150) if not book else (0, 130, 240) if book.reason else (60, 180, 60)
-        cv2.rectangle(out, (x1, y1), (x2, y2), colour, thick)
+        if region.corners is None:
+            cv2.rectangle(out, (x1, y1), (x2, y2), colour, thick)
+        else:
+            cv2.polylines(out, [np.round(region.corners).astype(int)], True, colour, thick, cv2.LINE_AA)
         if book:
             # OpenCV's built-in font is ASCII only.
             label = unicodedata.normalize("NFKD", book.title).encode("ascii", "ignore").decode()[:45] or "book"

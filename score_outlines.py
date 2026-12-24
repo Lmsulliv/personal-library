@@ -5,7 +5,7 @@
     .venv/bin/python score_outlines.py -a DIR       # also draw hits, misses and false outlines
 
 An outline counts as finding a book when their overlap (shared area over combined
-area) is at least half, one outline per book. Outlines mostly inside an "unsure"
+area) is at least half, one outline per book. It is "tight" at three quarters. Outlines mostly inside an "unsure"
 area, too cluttered to mark by hand, are not counted as false. Nothing is looked
 up online.
 """
@@ -50,7 +50,7 @@ def summary(name: str, books: int, results: list[dict]) -> str:
     found, false = sum(len(r["pairs"]) for r in results), sum(len(r["false"]) for r in results)
     fit = [f for r in results for f in r["fit"]]
     return (f"{name:<14}{books:>6}{found:>7}{found / max(1, books):>7.0%}{books - found:>8}{false:>7}"
-            f"{found / max(1, found + false):>9.0%}{np.mean(fit) if fit else 0:>7.2f}")
+            f"{found / max(1, found + false):>9.0%}{sum(f >= 0.75 for f in fit):>7}{np.mean(fit) if fit else 0:>7.2f}")
 
 
 def main() -> None:
@@ -61,7 +61,7 @@ def main() -> None:
 
     from bookspotter import Reader, load_image
     reader, results, total = Reader(), [], 0
-    print(f"{'photo':<14}{'books':>6}{'found':>7}{'':>7}{'missed':>8}{'false':>7}{'correct':>9}{'fit':>7}")
+    print(f"{'photo':<14}{'books':>6}{'found':>7}{'':>7}{'missed':>8}{'false':>7}{'correct':>9}{'tight':>7}{'fit':>7}")
     for name, marks in json.loads(TRUTH.read_text()).items():
         path = next((p for p in (HERE / "outlines" / name, HERE / "toScan" / name) if p.exists()), None)
         if path is None:

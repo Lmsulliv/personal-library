@@ -65,8 +65,12 @@ camera permission for your terminal or editor.
    that fit one author or series confirm each other, and that author's other books are then
    compared with the misread spines nearby.
 5. Images are also read in enlarged, overlapping tiles, so a crowded shelf yields many books. Books
-   are looked for at four scales, and an outline is kept only if enough of the views that could see
-   that book agree on it. Outlines round several books, or part of one, are dropped.
+   are looked for at four scales (five in photos of about 3900 pixels or more), and an outline is kept only if enough of the views that could see
+   that book agree on it. Outlines round several books, or part of one, are dropped. Faint finds
+   count if they line up with books already found on the same shelf or pile, and weak ones with
+   no text that stand alone are dropped.
+   Outlines are then fitted: neighbours share one boundary, spine ends and all four sides of a cover
+   move to the nearest clear edge, and spines lean as their lettering does.
 6. Books still not found are looked up on Hardcover, if set up, and matched just as strictly. These
    show `why: found on Hardcover`, and link to it in the `hardcover` column of saved files.
 7. Unrecognised books get a guess, from the strongest evidence available:
@@ -120,10 +124,10 @@ Open Library couldn't match is sent there too.
 
 ## Checking the outlines
 
-`outlines/truth.json` holds the 297 books marked by hand in the four photos in `toScan`, plus areas too
+`outlines/truth.json` holds the 438 books marked by hand in five photos in `toScan`, plus areas too
 cluttered to mark. After changing how books are found, compare the scores:
 
-    .venv/bin/python score_outlines.py          # books found, missed and falsely outlined
+    .venv/bin/python score_outlines.py          # books found, missed, falsely and tightly outlined
     .venv/bin/python score_outlines.py -a DIR   # also draw them: found green, missed red, false orange
 
 It works offline and leaves out photos that have been moved; copies in `outlines/` are used too. To add a photo,
