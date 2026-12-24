@@ -1,3 +1,7 @@
+# Rust
+target/
+/.cargo/config.toml
+
 # Python
 .venv/
 __pycache__/

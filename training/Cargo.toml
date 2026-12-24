@@ -1,0 +1,29 @@
+# Tunes the book detector. Kept out of the main workspace, as its machine-learning library is slow to compile.
+[package]
+name = "training"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["gpu"]
+gpu = ["burn/wgpu", "burn/fusion", "burn/autotune"] # runs on Metal
+cpu = ["burn/flex", "burn/rayon", "burn/simd"] # used if there is no gpu feature, and by the tests
+
+[dependencies]
+anyhow = "1"
+burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff"] }
+clap = { version = "4", features = ["derive"] }
+zip = { version = "9", default-features = false }
+
+[dev-dependencies]
+burn = { version = "0.22.1", default-features = false, features = ["flex", "rayon", "simd"] }
+tempfile = "3"
+
+[profile.release]
+debug = false
+
+[profile.dev.package."*"]
+debug = false

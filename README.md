@@ -4,11 +4,15 @@ Identifies books in photos, video files, webcams and network streams.
 
 ## Setup
 
-    python3 -m venv .venv
-    .venv/bin/pip install --only-binary :all: -r requirements.txt
+Needs a Mac with Apple silicon, [Rust](https://rustup.rs), [Homebrew](https://brew.sh) and Apple's command line tools
+(`xcode-select --install`).
 
-`--only-binary` stops pip from compiling OpenCV from source, which is very slow.
-The first run downloads a 36 MB detection model to `~/.cache/bookspotter`.
+    scripts/build-native.sh      # once: OpenCV, ffmpeg, libheif and ONNX Runtime; about 10 minutes
+    cargo build --release
+
+The script builds only the parts that are needed, in `~/.cache/bookspotter-build`, and changes nothing else on
+the computer. The program uses the libraries there, so keep that folder. The first run downloads the models for
+reading text (32 MB) to `~/.cache/bookspotter`.
 
 ### Contact email for Open Library (optional)
 
@@ -31,11 +35,11 @@ Hardcover and say so. To turn Hardcover off, remove the line.
 
 ## Use
 
-    .venv/bin/python bookspotter.py                        # default webcam
-    .venv/bin/python bookspotter.py 1                      # another camera
-    .venv/bin/python bookspotter.py rtsp://host/stream     # network stream
-    .venv/bin/python bookspotter.py shelf.jpg photos/      # images and folders
-    .venv/bin/python bookspotter.py tour.mp4 -o books.csv  # video, save results
+    target/release/bookspotter                        # default webcam
+    target/release/bookspotter 1                      # another camera
+    target/release/bookspotter rtsp://host/stream     # network stream
+    target/release/bookspotter shelf.jpg photos/      # images and folders
+    target/release/bookspotter tour.mp4 -o books.csv  # video, save results
 
 | Option | Effect |
 | --- | --- |
@@ -55,7 +59,7 @@ camera permission for your terminal or editor.
 
 ## How it works
 
-1. YOLOX, tuned on hand-marked shelves, finds books, and RapidOCR reads text at any angle, including upright
+1. YOLOX, tuned on hand-marked shelves, finds books, and the PP-OCRv6 models read text at any angle, including upright
    letters stacked down a spine.
 2. Text is grouped into one set per book, including leaning spines.
 3. Open Library is searched, and a result counts only if its title and author
@@ -129,8 +133,8 @@ Open Library couldn't match is sent there too.
 `outlines/truth.json` holds the 555 books marked by hand in seven photos in `toScan`, plus areas too
 cluttered to mark. After changing how books are found, compare the scores:
 
-    .venv/bin/python score_outlines.py          # books found, missed, falsely and tightly outlined
-    .venv/bin/python score_outlines.py -a DIR   # also draw them: found green, missed red, false orange
+    target/release/score_outlines          # books found, missed, falsely and tightly outlined
+    target/release/score_outlines -a DIR   # also draw them: found green, missed red, false orange
 
 It works offline and leaves out photos that have been moved; copies in `outlines/` are used too. To add a photo,
 add its name to the file with boxes as `[left, top, right, bottom]` in pixels.
@@ -140,17 +144,34 @@ add its name to the file with boxes as `[left, top, right, bottom]` in pixels.
 `book_detector.onnx` is the general YOLOX-s detector tuned on the marked photos. If it is missing, the general
 one is downloaded and used instead; it finds fewer books. To tune it again after marking more photos:
 
-    .venv/bin/python training/crops.py CROPS_DIR                      # makes training pictures, about 2 GB
-    python3 training/train.py CROPS_DIR book_detector.onnx            # needs TensorFlow; 10 to 20 minutes
+    cargo build --release -p bookspotter-crops
+    cargo build --release --manifest-path training/Cargo.toml --target-dir target/training
+    target/release/crops CROPS_DIR                                    # makes training pictures, about 2 GB
+    target/training/release/train CROPS_DIR book_detector.onnx        # about 15 minutes
+
+The trainer runs on the graphics chip and needs about 3.5 GB of free memory. Its build takes several GB in
+`target/training`, which can be deleted afterwards. Two runs on the same pictures differ very slightly.
 
 `CROPS_DIR` can be any folder, and can be deleted afterwards. Scores on photos the detector was trained on
 are flattering. For a fair test, leave a bookcase out, with every photo of it, and score only that:
 
-    .venv/bin/python training/crops.py CROPS_DIR -w timewheel
-    python3 training/train.py CROPS_DIR test.onnx
-    .venv/bin/python score_outlines.py -m test.onnx timewheel
+    target/release/crops CROPS_DIR -w timewheel
+    target/training/release/train CROPS_DIR test.onnx
+    target/release/score_outlines -m test.onnx timewheel
 
 Tested that way, bookcase by bookcase, the tuned detector finds 490 of the 555 books with 43 false outlines;
 the general one finds 466 with 45. The least scores a find needs (`TRAINED_CUTS`) were chosen on the same photos.
 
-Tests: `.venv/bin/python -m unittest`
+## The code
+
+| Folder | What it does |
+| --- | --- |
+| `crates/core` | text matching, and which text and boxes belong to one book; no images or network |
+| `crates/ocr` | reads text: a port of the parts of [RapidOCR](https://github.com/RapidAI/RapidOCR) that are needed |
+| `crates/vision` | finds books, fits outlines, reads barcodes and picture files |
+| `crates/lookup` | Open Library, Hardcover, memory, and guessing from neighbours |
+| `crates/cli` | the `bookspotter` and `score_outlines` programs, and live video |
+| `crates/crops`, `training` | tuning the detector |
+
+Tests: `cargo test`, and `cargo test --release --manifest-path training/Cargo.toml --target-dir target/training`
+for the trainer. They work offline.

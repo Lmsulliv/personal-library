@@ -1,0 +1,118 @@
+//! Identify books in images, video files, webcams and network video streams.
+
+use std::path::PathBuf;
+use std::process::{ExitCode, exit};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use bookspotter::app::{App, Options, lock, run_source};
+use bookspotter::live::{INTERRUPTED, RUNNING};
+use bookspotter_core::log;
+use clap::Parser;
+
+/// Identify books in images or live video.
+#[derive(Parser)]
+#[command(name = "bookspotter", version)]
+struct Args {
+    /// image, folder of images, video file, stream URL (rtsp/http), or camera number
+    #[arg(value_name = "SOURCE", default_value = "0")]
+    sources: Vec<String>,
+    /// save the books found to a .csv or .json file
+    #[arg(short, long, value_parser = output_file)]
+    output: Option<PathBuf>,
+    /// save images with the books outlined
+    #[arg(short, long, value_name = "DIR")]
+    annotate: Option<PathBuf>,
+    /// seconds between analysed video frames
+    #[arg(long, default_value_t = 0.5, value_parser = seconds, allow_negative_numbers = true)]
+    interval: f64,
+    /// read video frames in enlarged tiles too, for crowded shelves (slower; images always do this)
+    #[arg(long)]
+    detail: bool,
+    /// only report confirmed books
+    #[arg(long)]
+    no_guess: bool,
+    /// don't use or add to the books remembered from earlier scans (for shelves that aren't yours)
+    #[arg(long)]
+    no_memory: bool,
+    /// don't open a preview window for live video
+    #[arg(long)]
+    no_window: bool,
+    /// also show text that matched no book
+    #[arg(short, long)]
+    verbose: bool,
+}
+
+fn output_file(value: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
+    if ext == "csv" || ext == "json" {
+        Ok(path)
+    } else {
+        Err("must end in .csv or .json".into())
+    }
+}
+
+fn seconds(value: &str) -> Result<f64, String> {
+    match value.parse::<f64>() {
+        Ok(v) if (0.0..1e9).contains(&v) => Ok(v),
+        Ok(_) => Err("cannot be negative or endless".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let interrupted = || {
+        // Results are saved as they are found, so stopping at once loses nothing.
+        if INTERRUPTED.swap(true, Ordering::SeqCst) || !RUNNING.load(Ordering::SeqCst) {
+            exit(130);
+        }
+    };
+    if let Err(e) = ctrlc::set_handler(interrupted) {
+        log(format!("Ctrl+C may lose the summary: {e}"));
+    }
+    let app = match App::new(Options {
+        output: args.output,
+        annotate: args.annotate,
+        interval: args.interval,
+        detail: args.detail,
+        no_guess: args.no_guess,
+        no_memory: args.no_memory,
+        no_window: args.no_window,
+        verbose: args.verbose,
+    }) {
+        Ok(app) => Arc::new(app),
+        Err(e) => {
+            log(format!("error: {e:#}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    for source in &args.sources {
+        if let Err(e) = run_source(&app, source) {
+            app.count_error();
+            log(format!("error: {e:#}"));
+        }
+    }
+    app.library.stop();
+    let results = lock(&app.results);
+    if let Err(e) = results.save() {
+        log(format!("error: {e:#}"));
+        app.count_error();
+    }
+    let guesses = results
+        .rows()
+        .iter()
+        .filter(|r| r.status == "guess")
+        .count();
+    let guessed = if guesses > 0 {
+        format!(", {guesses} guessed.")
+    } else {
+        ".".into()
+    };
+    log(format!(
+        "{} book(s) identified{guessed}",
+        results.rows().len() - guesses
+    ));
+    ExitCode::from(u8::from(app.errors() > 0))
+}

@@ -1,0 +1,13 @@
+//! What bookspotter knows about books and text, with no image or network code.
+
+pub mod fuzz;
+pub mod grouping;
+pub mod matching;
+pub mod types;
+
+pub use types::*;
+
+/// Messages for the user go to stderr, so that results on stdout can be piped.
+pub fn log(message: impl AsRef<str>) {
+    eprintln!("{}", message.as_ref());
+}

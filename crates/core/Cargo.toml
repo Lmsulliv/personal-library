@@ -1,0 +1,9 @@
+[package]
+name = "bookspotter-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+regex.workspace = true
+unicode-normalization = "0.1"

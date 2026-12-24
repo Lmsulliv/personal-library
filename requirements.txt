@@ -1,7 +1,0 @@
-rapidocr>=3.9,<3.10
-onnxruntime
-opencv-python>=4.8,<5
-numpy
-requests
-rapidfuzz
-pillow-heif
