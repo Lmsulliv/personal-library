@@ -1,0 +1,23 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# macOS
+.DS_Store
+
+# Secrets
+.env
+
+# Personal photos to scan
+/toScan/
+
+# Scan output
+/results/
+/scanned/
+
+# Empty clone with its own .git
+/personal-library/
+
+# Testing info
+/outlines/
