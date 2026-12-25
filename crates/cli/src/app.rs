@@ -68,12 +68,13 @@ impl CoverColours for Covers {
 struct Picture<'a> {
     reader: &'a Mutex<Reader>,
     image: &'a Mat,
+    detail: bool,
 }
 
 impl Scene for Picture<'_> {
     fn zoom(&self, bbox: Rect) -> Vec<String> {
         lock(self.reader)
-            .zoom(self.image, bbox)
+            .zoom(self.image, bbox, self.detail)
             .unwrap_or_else(|e| {
                 log(format!("  could not reread a spine: {e:#}"));
                 Vec::new()
@@ -203,6 +204,7 @@ impl App {
         let scene = Picture {
             reader: &self.reader,
             image,
+            detail,
         };
         match lock(&self.second_look).look(&found, true, Some(&scene)) {
             Ok(better) => found = better,

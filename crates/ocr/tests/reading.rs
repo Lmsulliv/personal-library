@@ -2,25 +2,29 @@
 
 use std::path::PathBuf;
 
-use bookspotter_ocr::{DETECT, Ocr, RECOGNISE, Reading, TURN};
+use bookspotter_ocr::{Networks, Ocr, Reading, TURN};
 use opencv::core::{CV_8UC3, Mat, Point, ROTATE_90_CLOCKWISE, ROTATE_180, Scalar, rotate};
 use opencv::imgproc::{COLOR_BGR2GRAY, FONT_HERSHEY_SIMPLEX, LINE_AA, cvt_color_def, put_text};
 
 fn ocr() -> Option<Ocr> {
+    with(Networks::Small)
+}
+
+fn with(networks: Networks) -> Option<Ocr> {
     let folder = std::env::var_os("BOOKSPOTTER_OCR_MODELS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".cache/bookspotter-build/ocr-models")
+                .join(".cache/bookspotter/ocr-models")
         });
-    if [DETECT, TURN, RECOGNISE]
+    if [networks.detect(), TURN, networks.recognise()]
         .iter()
         .any(|name| !folder.join(name).exists())
     {
         eprintln!("skipped: no reading models in {}", folder.display());
         return None;
     }
-    Some(Ocr::new(&folder).unwrap())
+    Some(Ocr::new(&folder, networks).unwrap())
 }
 
 fn blank(width: i32, height: i32) -> Mat {
@@ -95,6 +99,19 @@ fn reads_upside_down_and_upright_text() {
 }
 
 #[test]
+fn medium_networks_read_the_same_page() {
+    let Some(mut ocr) = with(Networks::Medium) else {
+        return;
+    };
+    assert_eq!(texts(&ocr.read(&page()).unwrap()), PAGE);
+    let mut spine = texts(&ocr.read(&turned(&page(), ROTATE_90_CLOCKWISE)).unwrap());
+    spine.sort();
+    let mut expected = PAGE;
+    expected.sort();
+    assert_eq!(spine, expected);
+}
+
+#[test]
 fn reads_a_long_strip_in_its_own_coordinates() {
     let Some(mut ocr) = ocr() else { return };
     let mut strip = blank(1200, 60); // gets black bands, which must not show in the places
@@ -147,6 +164,8 @@ fn odd_images_do_not_panic() {
 
 #[test]
 fn says_which_model_is_missing() {
-    let error = Ocr::new("/nowhere".as_ref()).err().unwrap();
-    assert!(error.to_string().contains(DETECT), "{error}");
+    for networks in [Networks::Small, Networks::Medium] {
+        let error = Ocr::new("/nowhere".as_ref(), networks).err().unwrap();
+        assert!(error.to_string().contains(networks.detect()), "{error}");
+    }
 }

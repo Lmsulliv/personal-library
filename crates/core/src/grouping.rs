@@ -225,6 +225,39 @@ pub fn merge_lines(mut scored: Vec<(Line, f64)>) -> Vec<Line> {
     kept
 }
 
+/// Add what a second look at one book read, with scores, to what was read before.
+///
+/// A line that covers earlier ones takes their place only if it is clearly fuller than all of
+/// them together. Otherwise it is dropped, even if it differs: two versions of one title look
+/// like more text than the book has.
+pub fn reread(before: Vec<(Line, f64)>, mut again: Vec<(Line, f64)>) -> Vec<Line> {
+    let fullness = |(line, score): &(Line, f64)| line.text.chars().count() as f64 * score.powi(3);
+    again.sort_by(|a, b| order(fullness(b), fullness(a)));
+    let least = if before.is_empty() { 0.0 } else { 0.75 };
+    let mut kept = before;
+    for mut new in again {
+        let covered = |old: &(Line, f64)| {
+            shared(new.0.bbox, old.0.bbox) > 0.5
+                && (!(new.0.vertical() && old.0.vertical()) || same_spine(&new.0, &old.0))
+        };
+        let (old, rest): (Vec<_>, Vec<_>) = kept.iter().cloned().partition(covered);
+        if old.is_empty() {
+            if new.1 >= least {
+                kept.push(new);
+            }
+        } else if fullness(&new) > 1.1 * old.iter().map(fullness).sum::<f64>() {
+            // Boxes in a small picture come out too thick.
+            let size = old.iter().map(|(l, _)| l.size).fold(0.0, f64::max);
+            new.0.size = new.0.size.min(size);
+            kept = rest;
+            kept.push(new);
+        }
+    }
+    let mut lines: Vec<Line> = kept.into_iter().map(|(line, _)| line).collect();
+    lines.sort_by(|a, b| order(a.bbox[1], b.bbox[1]).then(order(a.bbox[0], b.bbox[0])));
+    lines
+}
+
 /// Overlapping squares of the given size that cover an image: x1, y1, x2, y2 in whole pixels.
 pub fn tiles(height: usize, width: usize, size: usize) -> Vec<[usize; 4]> {
     let starts = |n: usize| -> BTreeSet<usize> {
@@ -642,6 +675,54 @@ mod tests {
         books.iter_mut().for_each(|b| b.sort());
         books.sort();
         books
+    }
+
+    fn after(before: &[(&str, f64, f64)], again: &[(&str, f64, f64)]) -> Vec<String> {
+        // Each is a text, its score and where it starts on a level spine, at 10 a letter.
+        let lines = |of: &[(&str, f64, f64)], size: f64| -> Vec<(Line, f64)> {
+            of.iter()
+                .map(|&(t, score, x)| (line(t, x, 10.0, 10.0 * t.len() as f64, size), score))
+                .collect()
+        };
+        let mut found = reread(lines(before, 20.0), lines(again, 45.0));
+        assert!(before.is_empty() || found.iter().all(|l| l.size <= 20.0 || l.bbox[0] >= 500.0));
+        found.sort_by(|a, b| order(a.bbox[0], b.bbox[0]));
+        found.into_iter().map(|l| l.text).collect()
+    }
+
+    #[test]
+    fn second_look_replaces_only_what_it_reads_more_fully() {
+        // More of the title, though its box is far thicker.
+        assert_eq!(
+            after(&[("BRINGER", 0.9, 40.0)], &[("OATHBRINGER", 0.99, 0.0)]),
+            ["OATHBRINGER"]
+        );
+        // Another version of the same is no second title.
+        assert_eq!(
+            after(
+                &[("SDRENT's SHADOW", 0.8, 0.0)],
+                &[("SDONTNI's SADOW", 0.8, 0.0)]
+            ),
+            ["SDRENT's SHADOW"]
+        );
+        // Two lines run together say no more than the two.
+        let two = [("MICHAEL VEY", 0.95, 0.0), ("RICHARD", 0.95, 120.0)];
+        assert_eq!(
+            after(&two, &[("MCHAEL VEYRICHARD", 0.9, 0.0)]),
+            ["MICHAEL VEY", "RICHARD"]
+        );
+    }
+
+    #[test]
+    fn second_look_adds_what_was_missed() {
+        let author = [("SANDERSON", 0.99, 0.0)];
+        assert_eq!(
+            after(&author, &[("MISTBORN", 0.98, 500.0)]),
+            ["SANDERSON", "MISTBORN"]
+        );
+        assert_eq!(after(&author, &[("NISTRN", 0.65, 500.0)]), ["SANDERSON"]); // too unsure
+        assert_eq!(after(&[], &[("NISTRN", 0.65, 500.0)]), ["NISTRN"]); // better than nothing
+        assert_eq!(after(&author, &[]), ["SANDERSON"]);
     }
 
     #[test]

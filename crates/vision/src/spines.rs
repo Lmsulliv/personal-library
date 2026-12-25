@@ -1,0 +1,325 @@
+//! Reading each spine by itself: laid level, made one size, and packed on sheets with others.
+//!
+//! Small lettering between busy neighbours is often lost in a view of a whole shelf.
+
+use anyhow::Result;
+use bookspotter_core::Region;
+use opencv::core::{
+    BORDER_REPLICATE, CV_8UC3, Mat, Point2f, Rect as Pixels, Scalar, Size, Vector,
+    perspective_transform,
+};
+use opencv::{imgproc, prelude::*};
+
+use crate::pixels::resize;
+
+/// Four corners, clockwise from where the top left is on the sheet.
+type Quad = [[f64; 2]; 4];
+
+/// How thick spines are made. The reading network takes lines 48 pixels high.
+const THICK: f64 = 48.0;
+/// Covers and other shapes less long than this are read well enough in the photo.
+const LONG: f64 = 2.0;
+const MOST_ZOOM: f64 = 6.0;
+const THINNEST: f64 = 6.0;
+const SHEET: i32 = 1536;
+/// The text finder enlarges images that are lower than this.
+const LOWEST: i32 = 736;
+const GAP: i32 = 16;
+/// How far to look beyond the outline, which is tight, as a part of the thickness.
+const SLACK: f64 = 0.06;
+
+/// A picture of one spine, on its way to a sheet.
+struct Strip {
+    region: usize,
+    image: Mat,
+    /// Its corners in the photo.
+    from: Quad,
+}
+
+/// Where on a sheet a spine is, and how to get from there to the photo.
+struct Place {
+    region: usize,
+    on: Pixels,
+    back: Mat,
+}
+
+pub struct Sheet {
+    pub image: Mat,
+    places: Vec<Place>,
+}
+
+impl Sheet {
+    /// The place that has the middle of some text, and the text's corners in the photo.
+    pub fn locate(&self, quad: Quad) -> Result<Option<(usize, Quad)>> {
+        let [x, y] = [0, 1].map(|i| quad.iter().map(|p| p[i]).sum::<f64>() / 4.0);
+        let holds = |p: &Place| {
+            let (left, top) = (f64::from(p.on.x), f64::from(p.on.y));
+            (left..left + f64::from(p.on.width)).contains(&x)
+                && (top..top + f64::from(p.on.height)).contains(&y)
+        };
+        let Some(i) = self.places.iter().position(holds) else {
+            return Ok(None);
+        };
+        let place = &self.places[i];
+        let points: Vector<Point2f> = quad.iter().map(|&[x, y]| point([x, y])).collect();
+        let mut there = Vector::<Point2f>::new();
+        perspective_transform(&points, &mut there, &place.back)?;
+        let mut out = quad;
+        for (to, p) in out.iter_mut().zip(there) {
+            *to = [f64::from(p.x), f64::from(p.y)];
+        }
+        Ok(Some((i, out)))
+    }
+
+    /// The region whose spine is at a place.
+    pub fn region(&self, place: usize) -> usize {
+        self.places[place].region
+    }
+}
+
+fn point([x, y]: [f64; 2]) -> Point2f {
+    Point2f::new(x as f32, y as f32)
+}
+
+/// Every spine among the regions, on as few sheets as will hold them.
+pub fn sheets(image: &Mat, regions: &[Region]) -> Result<Vec<Sheet>> {
+    let mut strips = Vec::new();
+    for (i, region) in regions.iter().enumerate() {
+        let [x1, y1, x2, y2] = region.bbox;
+        let quad = region
+            .corners
+            .unwrap_or([[x1, y1], [x2, y1], [x2, y2], [x1, y2]]);
+        let [a, b, c, d] = quad;
+        let side = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+        let (wide, high) = (
+            (side(a, b) + side(d, c)) / 2.0,
+            (side(a, d) + side(b, c)) / 2.0,
+        );
+        if wide.min(high) < THINNEST || wide.max(high) < LONG * wide.min(high) {
+            continue;
+        }
+        let quad = grown(quad, SLACK * wide.min(high));
+        if high > wide {
+            // Level for a title that runs down the spine, and as it stands for one across it.
+            let [a, b, c, d] = quad;
+            strips.push(strip(image, i, [b, c, d, a], high, wide)?);
+        }
+        strips.push(strip(image, i, quad, wide, high)?);
+    }
+    pack(strips)
+}
+
+/// Move each corner outwards along both of its sides.
+fn grown(quad: Quad, by: f64) -> Quad {
+    std::array::from_fn(|i| {
+        let here = quad[i];
+        let push = |other: [f64; 2]| {
+            let (dx, dy) = (here[0] - other[0], here[1] - other[1]);
+            let length = dx.hypot(dy).max(1e-6);
+            [dx / length * by, dy / length * by]
+        };
+        let (p, q) = (push(quad[(i + 1) % 4]), push(quad[(i + 3) % 4]));
+        [here[0] + p[0] + q[0], here[1] + p[1] + q[1]]
+    })
+}
+
+/// Cut out a spine that is about `wide` by `high`, and make it the wanted size.
+fn strip(image: &Mat, region: usize, from: Quad, wide: f64, high: f64) -> Result<Strip> {
+    let most = f64::from(SHEET - 2 * GAP);
+    let zoom = (THICK / wide.min(high))
+        .min(MOST_ZOOM)
+        .min(most / wide.max(high));
+    let size = |by: f64| {
+        Size::new(
+            (wide * by).round().max(1.0) as i32,
+            (high * by).round().max(1.0) as i32,
+        )
+    };
+    // Shrinking is done after, as taking single pixels would break up thin letters.
+    let first = size(zoom.max(1.0));
+    let corners: Vector<Point2f> = from.into_iter().map(point).collect();
+    let change = imgproc::get_perspective_transform_def(&corners, &rectangle(first, 0, 0))?;
+    let mut flat = Mat::default();
+    imgproc::warp_perspective(
+        image,
+        &mut flat,
+        &change,
+        first,
+        imgproc::INTER_CUBIC,
+        BORDER_REPLICATE,
+        Scalar::default(),
+    )?;
+    if zoom < 1.0 {
+        flat = resize(&flat, size(zoom), imgproc::INTER_AREA)?;
+    }
+    Ok(Strip {
+        region,
+        image: flat,
+        from,
+    })
+}
+
+fn rectangle(size: Size, x: i32, y: i32) -> Vector<Point2f> {
+    let (w, h) = (size.width, size.height);
+    [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+        .into_iter()
+        .map(|(x, y)| Point2f::new(x as f32, y as f32))
+        .collect()
+}
+
+/// Lay out strips in rows, the highest first.
+fn pack(mut strips: Vec<Strip>) -> Result<Vec<Sheet>> {
+    strips.sort_by_key(|s| -s.image.rows());
+    let mut out = Vec::new();
+    let mut spots: Vec<(Strip, i32, i32)> = Vec::new();
+    let (mut x, mut y, mut tall) = (GAP, GAP, 0);
+    for strip in strips {
+        let Size { width, height } = strip.image.size()?;
+        if x + width + GAP > SHEET {
+            (x, y, tall) = (GAP, y + tall + GAP, 0);
+        }
+        if y + height + GAP > SHEET {
+            out.push(sheet(std::mem::take(&mut spots))?);
+            (x, y, tall) = (GAP, GAP, 0);
+        }
+        spots.push((strip, x, y));
+        x += width + GAP;
+        tall = tall.max(height);
+    }
+    if !spots.is_empty() {
+        out.push(sheet(spots)?);
+    }
+    Ok(out)
+}
+
+fn sheet(spots: Vec<(Strip, i32, i32)>) -> Result<Sheet> {
+    let end = spots.iter().map(|(s, _, y)| y + s.image.rows() + GAP).max();
+    let height = (end.unwrap_or(0).max(LOWEST) + 31) / 32 * 32;
+    let mut image = Mat::new_rows_cols_with_default(height, SHEET, CV_8UC3, Scalar::all(127.0))?;
+    let mut places = Vec::with_capacity(spots.len());
+    for (strip, x, y) in spots {
+        let size = strip.image.size()?;
+        let on = Pixels::new(x, y, size.width, size.height);
+        strip.image.copy_to(&mut Mat::roi_mut(&mut image, on)?)?;
+        let from: Vector<Point2f> = strip.from.into_iter().map(point).collect();
+        places.push(Place {
+            region: strip.region,
+            on,
+            back: imgproc::get_perspective_transform_def(&rectangle(size, x, y), &from)?,
+        });
+    }
+    Ok(Sheet { image, places })
+}
+
+#[cfg(test)]
+mod tests {
+    use opencv::core::{Point, Vec3b};
+
+    use super::*;
+
+    fn plain(width: i32, height: i32) -> Mat {
+        Mat::new_rows_cols_with_default(height, width, CV_8UC3, Scalar::all(200.0)).unwrap()
+    }
+
+    fn upright(x: f64, y: f64, w: f64, h: f64) -> Region {
+        Region::new([x, y, x + w, y + h], vec![])
+    }
+
+    /// The middle of what is red on a sheet, within one place.
+    fn red(sheet: &Sheet, on: Pixels) -> [f64; 2] {
+        let (mut sum, mut count) = ([0.0, 0.0], 0.0);
+        for y in on.y..on.y + on.height {
+            for x in on.x..on.x + on.width {
+                let [b, _, r] = sheet.image.at_2d::<Vec3b>(y, x).unwrap().0;
+                if r > 200 && b < 80 {
+                    sum = [sum[0] + f64::from(x) + 0.5, sum[1] + f64::from(y) + 0.5];
+                    count += 1.0;
+                }
+            }
+        }
+        assert!(count > 0.0, "the mark is not at {on:?}");
+        sum.map(|v| v / count)
+    }
+
+    #[test]
+    fn places_on_a_sheet_lead_back_to_the_photo() {
+        let mut image = plain(400, 600);
+        let mark = Point::new(130, 180); // near the top of a leaning spine
+        let colour = Scalar::new(0.0, 0.0, 255.0, 0.0);
+        imgproc::circle(
+            &mut image,
+            mark,
+            6,
+            colour,
+            imgproc::FILLED,
+            imgproc::LINE_8,
+            0,
+        )
+        .unwrap();
+        let mut leaning = upright(80.0, 100.0, 80.0, 400.0);
+        leaning.corners = Some([
+            [110.0, 100.0],
+            [160.0, 105.0],
+            [130.0, 500.0],
+            [80.0, 495.0],
+        ]);
+        let sheets = sheets(&image, &[upright(300.0, 50.0, 30.0, 300.0), leaning]).unwrap();
+        assert_eq!(sheets.len(), 1);
+        let sheet = &sheets[0];
+        let shapes: Vec<_> = (sheet.places.iter())
+            .filter(|p| p.region == 1)
+            .map(|p| p.on)
+            .collect();
+        assert_eq!(shapes.len(), 2); // as it stands and laid level
+        assert!(shapes[0].height > shapes[0].width && shapes[1].width > shapes[1].height);
+        // A title that runs down the spine starts on the left once it is level.
+        assert!(red(sheet, shapes[1])[0] < f64::from(shapes[1].x + shapes[1].width / 2));
+        for on in shapes {
+            let [x, y] = red(sheet, on);
+            let quad = [
+                [x - 2.0, y - 1.0],
+                [x + 2.0, y - 1.0],
+                [x + 2.0, y + 1.0],
+                [x - 2.0, y + 1.0],
+            ];
+            let (place, there) = sheet.locate(quad).unwrap().unwrap();
+            assert_eq!(sheet.region(place), 1);
+            let middle = [0, 1].map(|i| there.iter().map(|p| p[i]).sum::<f64>() / 4.0);
+            assert!(
+                (middle[0] - 130.5).abs() < 1.5 && (middle[1] - 180.5).abs() < 1.5,
+                "{middle:?}"
+            );
+        }
+        assert!(sheet.locate([[2.0, 2.0]; 4]).unwrap().is_none()); // in the margin
+    }
+
+    #[test]
+    fn every_spine_gets_its_own_place_and_covers_get_none() {
+        let mut regions: Vec<Region> = (0..150)
+            .map(|i| upright(f64::from(i) * 20.0, 10.0, 18.0, 400.0))
+            .collect();
+        regions.push(upright(0.0, 500.0, 300.0, 40.0)); // lying flat
+        regions.push(upright(400.0, 500.0, 200.0, 300.0)); // a cover
+        regions.push(upright(700.0, 500.0, 4.0, 300.0)); // too thin
+        let sheets = sheets(&plain(3000, 900), &regions).unwrap();
+        assert!(sheets.len() > 1);
+        let mut count = vec![0; regions.len()];
+        for sheet in &sheets {
+            assert!(sheet.image.cols() == SHEET && (LOWEST..=SHEET).contains(&sheet.image.rows()));
+            for (i, p) in sheet.places.iter().enumerate() {
+                count[p.region] += 1;
+                assert_eq!(p.on.width.min(p.on.height), 48);
+                assert!(p.on.x + p.on.width < SHEET && p.on.y + p.on.height < sheet.image.rows());
+                let apart = |q: &Place| (p.on & q.on).area() == 0;
+                assert!(sheet.places[..i].iter().all(apart));
+            }
+        }
+        assert!(count[..150].iter().all(|&n| n == 2));
+        assert_eq!(count[150..], [1, 0, 0]);
+    }
+
+    #[test]
+    fn no_spines_no_sheets() {
+        assert!(sheets(&plain(50, 50), &[]).unwrap().is_empty());
+    }
+}

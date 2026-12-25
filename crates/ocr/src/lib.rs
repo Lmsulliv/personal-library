@@ -36,9 +36,35 @@ pub struct Reading {
     pub quad: [[f64; 2]; 4],
 }
 
-pub const DETECT: &str = "PP-OCRv6_det_small.onnx";
+/// Which networks find and read lines of text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Networks {
+    /// Quick enough for live video.
+    Small,
+    /// Reads more, but takes three to four times as long.
+    Medium,
+}
+
+impl Networks {
+    /// The file with the network that finds lines.
+    pub fn detect(self) -> &'static str {
+        match self {
+            Networks::Small => "PP-OCRv6_det_small.onnx",
+            Networks::Medium => "PP-OCRv6_det_medium.onnx",
+        }
+    }
+
+    /// The file with the network that reads them.
+    pub fn recognise(self) -> &'static str {
+        match self {
+            Networks::Small => "PP-OCRv6_rec_small.onnx",
+            Networks::Medium => "PP-OCRv6_rec_medium.onnx",
+        }
+    }
+}
+
+/// The file with the network that tells which way up a line is, the same for both.
 pub const TURN: &str = "ch_ppocr_mobile_v2.0_cls_mobile.onnx";
-pub const RECOGNISE: &str = "PP-OCRv6_rec_small.onnx";
 
 const MIN_SCORE: f64 = 0.5;
 const MIN_SIDE: i32 = 30;
@@ -84,11 +110,11 @@ pub struct Ocr {
 
 impl Ocr {
     /// `models` is the folder that holds the three model files.
-    pub fn new(models: &Path) -> Result<Ocr> {
+    pub fn new(models: &Path, networks: Networks) -> Result<Ocr> {
         Ok(Ocr {
-            detector: Detector::new(session(&models.join(DETECT))?),
+            detector: Detector::new(session(&models.join(networks.detect()))?),
             turner: Turner::new(session(&models.join(TURN))?),
-            recogniser: Recogniser::new(session(&models.join(RECOGNISE))?)?,
+            recogniser: Recogniser::new(session(&models.join(networks.recognise()))?)?,
         })
     }
 

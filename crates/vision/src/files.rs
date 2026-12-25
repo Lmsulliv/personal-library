@@ -6,6 +6,7 @@ use std::{fs, process};
 
 use anyhow::{Context, Result, bail};
 use bookspotter_core::log;
+use bookspotter_ocr::Networks;
 use sha2::{Digest, Sha256};
 
 /// A file to download, and the SHA-256 sum that it must have.
@@ -21,23 +22,44 @@ const DETECTOR: Model = Model {
     sha256: "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
 };
 
-const READERS: [Model; 3] = [
-    Model {
-        file: bookspotter_ocr::DETECT,
-        url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx",
-        sha256: "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
-    },
-    Model {
-        file: bookspotter_ocr::TURN,
-        url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx",
-        sha256: "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c",
-    },
-    Model {
-        file: bookspotter_ocr::RECOGNISE,
-        url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx",
-        sha256: "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
-    },
-];
+/// Tells which way up a line of text is.
+const TURN: Model = Model {
+    file: bookspotter_ocr::TURN,
+    url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+    sha256: "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c",
+};
+
+/// Finds and reads lines of text.
+fn readers(networks: Networks) -> [Model; 3] {
+    let (detect, recognise) = match networks {
+        Networks::Small => (
+            (
+                "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx",
+                "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
+            ),
+            (
+                "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx",
+                "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
+            ),
+        ),
+        Networks::Medium => (
+            (
+                "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/det/PP-OCRv6_det_medium.onnx",
+                "92078b7355007ccfffcd4c8cd441a3afd4538904d06881b29a155e1e679907c2",
+            ),
+            (
+                "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/rec/PP-OCRv6_rec_medium.onnx",
+                "eef444829dbbe18d7fea59a3f6eb75647518d2b3a9568d27c92e42940204894b",
+            ),
+        ),
+    };
+    let model = |file, (url, sha256)| Model { file, url, sha256 };
+    [
+        model(networks.detect(), detect),
+        TURN,
+        model(networks.recognise(), recognise),
+    ]
+}
 
 /// `CACHE_DIR`: $BOOKSPOTTER_CACHE, or ~/.cache/bookspotter
 pub fn cache_dir() -> PathBuf {
@@ -59,10 +81,19 @@ pub fn general_detector() -> Result<PathBuf> {
     Ok(folder.join(DETECTOR.file))
 }
 
+/// Where the models that read text are kept.
+pub(crate) fn ocr_folder() -> PathBuf {
+    cache_dir().join("ocr-models")
+}
+
 /// The folder with the models that read text, downloaded if they aren't there yet.
-pub fn ocr_models() -> Result<PathBuf> {
-    let folder = cache_dir().join("ocr-models");
-    fetch_missing(&folder, &READERS, "text reader (32 MB, first run only)")?;
+pub fn ocr_models(networks: Networks) -> Result<PathBuf> {
+    let folder = ocr_folder();
+    let what = match networks {
+        Networks::Small => "text reader for video (32 MB, first time only)",
+        Networks::Medium => "text reader for photos (139 MB, first time only)",
+    };
+    fetch_missing(&folder, &readers(networks), what)?;
     Ok(folder)
 }
 

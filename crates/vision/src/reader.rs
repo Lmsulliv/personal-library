@@ -1,14 +1,15 @@
 //! Image -> regions with text and ISBNs.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use bookspotter_core::grouping::{
-    Find, combine_boxes, group_lines, join_letters, merge_lines, tiles, whole,
+    Find, combine_boxes, group_lines, join_letters, merge_lines, reread, tiles, whole,
 };
 use bookspotter_core::matching::{is_alnum, is_space, valid_isbn};
 use bookspotter_core::{Line, Rect, Region};
-use bookspotter_ocr::Ocr;
+use bookspotter_ocr::{Networks, Ocr, Reading};
 use opencv::core::{
     BORDER_REPLICATE, Mat, NORM_MINMAX, Point2f, Scalar, Vector, copy_make_border, no_array,
     normalize,
@@ -21,33 +22,65 @@ use crate::detector::BookDetector;
 use crate::files::ocr_models;
 use crate::outlines::{fit_outlines, split_sets};
 use crate::pixels::{blur, part, scale};
+use crate::spines;
+
+/// Reads text with the medium networks where detail is wanted, else with the small ones, which
+/// keep up with video. Each is loaded when first needed: many scans need only one.
+#[derive(Default)]
+struct TextReader {
+    /// The folder with the models; None for the usual one, to which missing ones are downloaded.
+    models: Option<PathBuf>,
+    small: Option<Ocr>,
+    medium: Option<Ocr>,
+}
+
+impl TextReader {
+    fn get(&mut self, detail: bool) -> Result<&mut Ocr> {
+        let (slot, networks) = if detail {
+            (&mut self.medium, Networks::Medium)
+        } else {
+            (&mut self.small, Networks::Small)
+        };
+        if let Some(ocr) = slot {
+            return Ok(ocr);
+        }
+        let ocr = match &self.models {
+            Some(folder) => Ocr::new(folder, networks)?,
+            None => Ocr::new(&ocr_models(networks)?, networks)?,
+        };
+        Ok(slot.insert(ocr))
+    }
+}
 
 pub struct Reader {
     detector: BookDetector,
-    ocr: Ocr,
+    text: TextReader,
     barcode: BarcodeDetector,
 }
 
 impl Reader {
     /// `detector` is the tuned book detector; the general one is used if it is missing.
     pub fn new(detector: &Path) -> Result<Reader> {
-        let detector = BookDetector::new(detector)?;
-        Reader::with(detector, &ocr_models()?)
+        Reader::with(BookDetector::new(detector)?, None)
     }
 
-    /// `models` is the folder with the models that read text.
-    pub fn with(detector: BookDetector, models: &Path) -> Result<Reader> {
+    /// `models` is the folder with the models that read text, if not the usual one.
+    pub fn with(detector: BookDetector, models: Option<PathBuf>) -> Result<Reader> {
         Ok(Reader {
             detector,
-            ocr: Ocr::new(models)?,
+            text: TextReader {
+                models,
+                ..TextReader::default()
+            },
             barcode: BarcodeDetector::default()?,
         })
     }
 
-    /// `detail` also reads enlarged tiles: slower, but finds small spines.
+    /// `detail` reads more closely, in enlarged tiles too: slower, but finds small spines.
     pub fn read(&mut self, image: &Mat, detail: bool) -> Result<Vec<Region>> {
         let (h, w) = (image.rows() as usize, image.cols() as usize);
-        let mut lines = self.lines(image, (0, 0), 1.0)?;
+        let careful = detail; // a small photo has no use for tiles, but does for the better networks
+        let mut lines = self.lines(image, (0, 0), 1.0, careful)?;
         let longest = w.max(h);
         let detail = detail && longest >= 1000;
         if detail {
@@ -63,14 +96,18 @@ impl Reader {
                 } else {
                     view.try_clone()?
                 };
-                lines.extend(self.lines(&view, (tile[0], tile[1]), zoom)?);
+                lines.extend(self.lines(&view, (tile[0], tile[1]), zoom, careful)?);
             }
         }
+        let scored = lines.clone();
         let lines = merge_lines(lines);
         let boxes = self.boxes(image, detail, &lines)?;
         let (lines, boxes) = split_sets(image, lines, boxes)?;
         let mut regions = group_lines(lines, boxes);
         fit_outlines(image, &mut regions)?;
+        if detail {
+            self.read_spines(image, &mut regions, &scored)?;
+        }
         for (code, bbox) in isbns(&self.barcode, image)? {
             let (cx, cy) = ((bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0);
             let holds = |r: &&mut Region| {
@@ -97,25 +134,59 @@ impl Reader {
         image: &Mat,
         (x0, y0): (usize, usize),
         zoom: f64,
+        detail: bool,
     ) -> Result<Vec<(Line, f64)>> {
-        let (mut lines, mut letters) = (Vec::new(), Vec::new());
-        for reading in self.ocr.read(image)? {
-            let text = reading.text.trim_matches(is_space);
-            let quad = reading
-                .quad
-                .map(|[x, y]| [x / zoom + x0 as f64, y / zoom + y0 as f64]);
-            if reading.score >= 0.5 && (1..=3).contains(&text.chars().count()) {
-                letters.push((text.to_string(), quad));
+        let readings = self
+            .text
+            .get(detail)?
+            .read(image)?
+            .into_iter()
+            .map(|reading| {
+                let place = |[x, y]: [f64; 2]| [x / zoom + x0 as f64, y / zoom + y0 as f64];
+                Reading {
+                    quad: reading.quad.map(place),
+                    ..reading
+                }
+            });
+        Ok(sound(readings))
+    }
+
+    /// Read each spine by itself too, for lines that were missed or cut short. `scored` has the
+    /// lines read so far, with their scores.
+    fn read_spines(
+        &mut self,
+        image: &Mat,
+        regions: &mut [Region],
+        scored: &[(Line, f64)],
+    ) -> Result<()> {
+        let mut found: Vec<Vec<(Line, f64)>> = vec![Vec::new(); regions.len()];
+        let ocr = self.text.get(true)?;
+        for sheet in spines::sheets(image, regions)? {
+            // By place, so that letters of different books aren't joined to words.
+            let mut places: BTreeMap<usize, Vec<Reading>> = BTreeMap::new();
+            for reading in ocr.read(&sheet.image)? {
+                if let Some((place, quad)) = sheet.locate(reading.quad)? {
+                    let there = places.entry(place).or_default();
+                    there.push(Reading { quad, ..reading });
+                }
             }
-            if reading.score >= 0.6
-                && text.chars().filter(|&c| c == '_' || is_alnum(c)).count() >= 2
-            {
-                lines.push((Line::from_quad(text, quad), reading.score));
+            for (place, readings) in places {
+                found[sheet.region(place)].extend(sound(readings));
             }
         }
-        // fuller than a clipped reading
-        lines.extend(join_letters(&letters).into_iter().map(|line| (line, 0.98)));
-        Ok(lines)
+        for (region, again) in regions.iter_mut().zip(found) {
+            if again.is_empty() {
+                continue;
+            }
+            let score = |line: &Line| scored.iter().find(|(l, _)| l == line).map_or(1.0, |s| s.1);
+            let before = std::mem::take(&mut region.lines);
+            let before = before.into_iter().map(|l| {
+                let score = score(&l);
+                (l, score)
+            });
+            region.lines = reread(before.collect(), again);
+        }
+        Ok(())
     }
 
     /// Boxes round books. `detail` looks at several scales, as a spine that is
@@ -141,8 +212,8 @@ impl Reader {
         Ok(combine_boxes(&views, lines, self.detector.cuts))
     }
 
-    /// Read one spine again, much enlarged, a slice at a time.
-    pub fn zoom(&mut self, image: &Mat, bbox: Rect) -> Result<Vec<String>> {
+    /// Read one spine again, much enlarged, a slice at a time. `detail` is as for `read`.
+    pub fn zoom(&mut self, image: &Mat, bbox: Rect, detail: bool) -> Result<Vec<String>> {
         let [x1, y1, x2, y2] = bbox;
         let slack = 0.06 * (x2 - x1).min(y2 - y1); // outlines are tight; don't clip letters
         let grown = [x1 - slack, y1 - slack, x2 + slack, y2 + slack].map(|v| v as i64);
@@ -164,6 +235,7 @@ impl Reader {
             vec![(0.0, 1.0)]
         };
         let mut found = Vec::new();
+        let ocr = self.text.get(detail)?;
         for (a, b) in slices {
             let start = (a * f64::from(h)) as i64;
             let end = ((b * f64::from(h)) as i64).max(start + 4);
@@ -191,15 +263,28 @@ impl Reader {
                 -1,
                 &no_array(),
             )?;
-            let texts = self
-                .ocr
-                .read(&clear)?
-                .into_iter()
-                .map(|reading| reading.text);
+            let texts = ocr.read(&clear)?.into_iter().map(|reading| reading.text);
             found.extend(texts.filter(|t| t.trim_matches(is_space).chars().count() >= 3));
         }
         Ok(found)
     }
+}
+
+/// The readings that are sure enough, as lines with their scores.
+fn sound(readings: impl IntoIterator<Item = Reading>) -> Vec<(Line, f64)> {
+    let (mut lines, mut letters) = (Vec::new(), Vec::new());
+    for Reading { text, score, quad } in readings {
+        let text = text.trim_matches(is_space);
+        if score >= 0.5 && (1..=3).contains(&text.chars().count()) {
+            letters.push((text.to_string(), quad));
+        }
+        if score >= 0.6 && text.chars().filter(|&c| c == '_' || is_alnum(c)).count() >= 2 {
+            lines.push((Line::from_quad(text, quad), score));
+        }
+    }
+    // fuller than a clipped reading
+    lines.extend(join_letters(&letters).into_iter().map(|line| (line, 0.98)));
+    lines
 }
 
 /// Valid ISBNs on barcodes, and where they are.
@@ -250,7 +335,9 @@ fn looks(height: usize, width: usize, detail: bool) -> Vec<[usize; 4]> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::path::PathBuf;
 
+    use bookspotter_ocr::TURN;
     use opencv::core::CV_8UC3;
 
     use super::*;
@@ -333,17 +420,9 @@ mod tests {
     /// A drawn cover, read with the real models if they are here.
     #[test]
     fn drawn_cover_is_found_and_read() {
-        let trained = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../book_detector.onnx");
-        let home = std::env::var_os("HOME").unwrap_or_default();
-        let models = Path::new(&home).join(".cache/bookspotter-build/ocr-models");
-        if !trained.exists() || !models.exists() {
-            eprintln!(
-                "skipped: no models at {} and {}",
-                trained.display(),
-                models.display()
-            );
+        let Some((trained, models)) = models() else {
             return;
-        }
+        };
         let mut image =
             Mat::new_rows_cols_with_default(600, 500, CV_8UC3, Scalar::all(200.0)).unwrap();
         let cover = opencv::core::Rect::new(100, 80, 300, 440);
@@ -367,7 +446,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut reader = Reader::with(BookDetector::new(&trained).unwrap(), &models).unwrap();
+        let mut reader = Reader::with(BookDetector::new(&trained).unwrap(), Some(models)).unwrap();
         let regions = reader.read(&image, true).unwrap();
         assert_eq!(regions.len(), 1, "{regions:?}");
         assert_eq!(
@@ -375,8 +454,91 @@ mod tests {
             "MIDDLEMARCH/GEORGEELIOT"
         );
         assert!(regions[0].look.is_some());
-        let larger = reader.zoom(&image, regions[0].bbox).unwrap();
+        let larger = reader.zoom(&image, regions[0].bbox, true).unwrap();
         assert!(larger.iter().any(|t| t.contains("ELIOT")), "{larger:?}");
+        // Video without detail never needs the slower networks, nor a photo the quick ones.
+        assert!(reader.text.medium.is_some() && reader.text.small.is_none());
+        let mut reader =
+            Reader::with(BookDetector::new(&trained).unwrap(), reader.text.models).unwrap();
+        assert!(!reader.read(&image, false).unwrap().is_empty());
+        reader.zoom(&image, regions[0].bbox, false).unwrap();
+        assert!(reader.text.medium.is_none() && reader.text.small.is_some());
+    }
+
+    fn models() -> Option<(PathBuf, PathBuf)> {
+        let trained = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../book_detector.onnx");
+        let models = crate::files::ocr_folder();
+        let there = |networks: Networks| {
+            [networks.detect(), TURN, networks.recognise()]
+                .iter()
+                .all(|file| models.join(file).exists())
+        };
+        if trained.exists() && there(Networks::Small) && there(Networks::Medium) {
+            return Some((trained, models));
+        }
+        eprintln!(
+            "skipped: no models at {} and {}",
+            trained.display(),
+            models.display()
+        );
+        None
+    }
+
+    /// A title down a drawn spine that nothing has read yet, with the real models if they are here.
+    #[test]
+    fn spine_is_read_by_itself() {
+        let Some((trained, models)) = models() else {
+            return;
+        };
+        let mut level =
+            Mat::new_rows_cols_with_default(40, 400, CV_8UC3, Scalar::new(90.0, 40.0, 20.0, 0.0))
+                .unwrap();
+        imgproc::put_text(
+            &mut level,
+            "MIDDLEMARCH",
+            opencv::core::Point::new(60, 30),
+            imgproc::FONT_HERSHEY_DUPLEX,
+            1.0,
+            Scalar::all(255.0),
+            2,
+            imgproc::LINE_AA,
+            false,
+        )
+        .unwrap();
+        let mut spine = Mat::default();
+        opencv::core::rotate(&level, &mut spine, opencv::core::ROTATE_90_CLOCKWISE).unwrap();
+        let mut image =
+            Mat::new_rows_cols_with_default(600, 500, CV_8UC3, Scalar::all(200.0)).unwrap();
+        let at = opencv::core::Rect::new(200, 100, 40, 400);
+        spine
+            .copy_to(&mut Mat::roi_mut(&mut image, at).unwrap())
+            .unwrap();
+        let mut reader = Reader::with(BookDetector::new(&trained).unwrap(), Some(models)).unwrap();
+        let bbox = [200.0, 100.0, 240.0, 500.0];
+        // A clipped reading gives way to the full one, and a book elsewhere is left alone.
+        let clipped = Line::from_box("MIDDL", 202.0, 160.0, 36.0, 100.0);
+        let clipped = Line {
+            direction: (0.0, 1.0),
+            size: 36.0,
+            ..clipped
+        };
+        let other = Line::from_box("OTHER", 20.0, 20.0, 60.0, 20.0);
+        let mut regions = [
+            Region::new(bbox, vec![clipped.clone()]),
+            Region::new([10.0, 10.0, 100.0, 90.0], vec![other.clone()]),
+        ];
+        reader
+            .read_spines(&image, &mut regions, &[(clipped, 0.9)])
+            .unwrap();
+        assert_eq!(regions[0].text(), "MIDDLEMARCH");
+        let line = &regions[0].lines[0];
+        assert!(line.vertical() && line.direction.1 > 0.9, "{line:?}");
+        let [x1, y1, x2, y2] = line.bbox;
+        assert!(
+            x1 > 190.0 && x2 < 250.0 && y1 > 140.0 && y2 < 420.0,
+            "{line:?}"
+        );
+        assert_eq!(regions[1].lines, [other]);
     }
 
     #[test]

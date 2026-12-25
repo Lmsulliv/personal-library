@@ -8,5 +8,6 @@ mod numbers;
 pub mod outlines;
 mod pixels;
 pub mod reader;
+mod spines;
 
 pub use reader::Reader;

@@ -11,8 +11,9 @@ Needs a Mac with Apple silicon, [Rust](https://rustup.rs), [Homebrew](https://br
     cargo build --release
 
 The script builds only the parts that are needed, in `~/.cache/bookspotter-build`, and changes nothing else on
-the computer. The program uses the libraries there, so keep that folder. The first run downloads the models for
-reading text (32 MB) to `~/.cache/bookspotter`.
+the computer. The program uses the libraries there, so keep that folder. The models for
+reading text are downloaded to `~/.cache/bookspotter` when first needed: 139 MB for photos and `--detail`, 32 MB for
+other video.
 
 ### Open Library on this computer (optional)
 
@@ -73,8 +74,12 @@ camera permission for your terminal or editor.
 ## How it works
 
 1. YOLOX, tuned on hand-marked shelves, finds books, and the PP-OCRv6 models read text at any angle, including upright
-   letters stacked down a spine.
+   letters stacked down a spine. Images, and video with `--detail`, are read with the medium models, which
+   identify about a third more books but take three to four times as long; other video uses the small ones.
 2. Text is grouped into one set per book, including leaning spines.
+   In images, and with `--detail`, each spine is then read again by itself: laid level, made one size,
+   and packed on sheets with the others. This adds text that was missed, and replaces a line only with a clearly
+   fuller one.
 3. Open Library is searched, and a result counts only if its title and author
    (or a long, distinctive title) match the text. ISBN barcodes are looked up directly.
 
