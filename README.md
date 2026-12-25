@@ -14,6 +14,18 @@ The script builds only the parts that are needed, in `~/.cache/bookspotter-build
 the computer. The program uses the libraries there, so keep that folder. The first run downloads the models for
 reading text (32 MB) to `~/.cache/bookspotter`.
 
+### Open Library on this computer (optional)
+
+By default books are looked up on openlibrary.org, which allows only about one lookup a second. A
+copy of its catalogue on this computer answers in milliseconds:
+
+    scripts/build-library.sh
+
+This downloads Open Library's monthly files (about 18 GB, deleted afterwards; `--keep` keeps them) and
+makes an index in `~/.cache/bookspotter/openlibrary` (about 5 GB). Run it again to update: the copy only
+knows books added before its date, which is shown when a scan starts. Use `--online` to look
+books up on openlibrary.org instead, or delete the folder to go back to that for good.
+
 ### Contact email for Open Library (optional)
 
 Open Library allows three lookups a second instead of one if you give a contact email. No account
@@ -50,6 +62,7 @@ Hardcover and say so. To turn Hardcover off, remove the line.
 | `--interval N` | seconds between analysed video frames (default 0.5) |
 | `--no-memory` | don't use or add to the books remembered from earlier scans |
 | `--no-window` | live video without a preview window |
+| `--online` | use openlibrary.org even if there is a copy of it on this computer |
 | `-v` | also show text that matched no book |
 
 Images can be JPEG, PNG, WebP, BMP, TIFF or HEIC (iPhone photos).
@@ -111,8 +124,8 @@ delete its entry; to forget everything, delete the file.
 Answers from Open Library and Hardcover are saved in `lookups.sqlite` in the same folder for 30 days (7 if
 nothing was found), so scanning the same shelf again is much faster. It is safe to delete.
 
-Images stay on your computer. The text read from them is sent to Open Library,
-and cover pictures are downloaded from it. With Hardcover set up, text from books that
+Images stay on your computer. The text read from them is sent to Open Library, unless there is a
+copy of it on this computer, and cover pictures are downloaded from it. With Hardcover set up, text from books that
 Open Library couldn't match is sent there too.
 
 ## Limits
@@ -120,7 +133,8 @@ Open Library couldn't match is sent there too.
 - Text must be legible. Distant shelves, blur and ornate lettering are missed.
 - Use original photos. Dragging from Apple Photos can give a reduced copy; use File > Export >
   Export Unmodified Original. Crowded photos under 1600 pixels on the long side get a warning.
-- New lookups are limited to about one a second on each site (three on Open Library with an email), so a crowded shelf can take a few minutes the first time.
+- New lookups are limited to about one a second on each site (three on Open Library with an email), so a crowded shelf
+  can take a few minutes the first time. A copy of Open Library on this computer has no such limit.
 - Guesses are often wrong. If neighbours have nothing useful in common, no guess is made.
 - Books missing from Open Library (and Hardcover, if set up) are not identified; `-v` shows their text.
 - The percentage is a text-match score, not a probability. Books with nearly the
@@ -169,8 +183,8 @@ the general one finds 466 with 45. The least scores a find needs (`TRAINED_CUTS`
 | `crates/core` | text matching, and which text and boxes belong to one book; no images or network |
 | `crates/ocr` | reads text: a port of the parts of [RapidOCR](https://github.com/RapidAI/RapidOCR) that are needed |
 | `crates/vision` | finds books, fits outlines, reads barcodes and picture files |
-| `crates/lookup` | Open Library, Hardcover, memory, and guessing from neighbours |
-| `crates/cli` | the `bookspotter` and `score_outlines` programs, and live video |
+| `crates/lookup` | Open Library (online, or a copy made from its monthly files), Hardcover, memory, and guessing from neighbours |
+| `crates/cli` | the `bookspotter`, `index_books` and `score_outlines` programs, and live video |
 | `crates/crops`, `training` | tuning the detector |
 
 Tests: `cargo test`, and `cargo test --release --manifest-path training/Cargo.toml --target-dir target/training`

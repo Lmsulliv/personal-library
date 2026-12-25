@@ -20,8 +20,8 @@ use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::CoverColours;
 use crate::web::{Clock, Http, Reply, Request, SystemClock, Transport};
+use crate::{CoverColours, LocalLibrary};
 
 /// Subjects that say nothing about a book.
 const VAGUE_SUBJECTS: [&str; 11] = [
@@ -644,6 +644,8 @@ impl Desk {
 
 pub struct OpenLibrary {
     desk: Desk,
+    /// Asked instead of the website, except for covers.
+    local: Option<LocalLibrary>,
     colours: Option<Arc<dyn CoverColours>>,
     covers: Mutex<HashMap<i64, Option<(Look, Tint)>>>,
 }
@@ -660,9 +662,20 @@ impl OpenLibrary {
     ) -> OpenLibrary {
         OpenLibrary {
             desk: Desk::new(saved, Self::FIELDS, email),
+            local: None,
             colours: covers,
             covers: Mutex::default(),
         }
+    }
+
+    /// Look books up in a copy on this computer, if there is one.
+    pub fn with_local(mut self, local: Option<LocalLibrary>) -> OpenLibrary {
+        self.local = local;
+        self
+    }
+
+    pub fn local(&self) -> Option<&LocalLibrary> {
+        self.local.as_ref()
     }
 
     /// The same over another network and clock, for tests.
@@ -724,9 +737,13 @@ impl OpenLibrary {
 
 impl Catalogue for OpenLibrary {
     fn get(&self, params: Params) -> Result<Docs, LookupFailed> {
+        if let Some(local) = &self.local {
+            return local.search(params).map(Arc::new);
+        }
         self.desk.get(params, || self.ask(params))
     }
 
+    /// Stays at none with a copy on this computer, where there is no need to save effort.
     fn requests(&self) -> u64 {
         self.desk.requests.load(Ordering::Relaxed)
     }

@@ -8,7 +8,8 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use anyhow::{Context, Result, bail, ensure};
 use bookspotter_core::{Book, Found, Look, Rect, Region, Tint, log};
 use bookspotter_lookup::{
-    Catalogue, CoverColours, Hardcover, Memory, OpenLibrary, SavedLookups, Scene, SecondLook,
+    Catalogue, CoverColours, Hardcover, LocalLibrary, Memory, OpenLibrary, SavedLookups, Scene,
+    SecondLook,
 };
 use bookspotter_vision::{Reader, colour, files, images};
 use opencv::core::{Mat, Vector};
@@ -32,6 +33,7 @@ pub struct Options {
     pub no_guess: bool,
     pub no_memory: bool,
     pub no_window: bool,
+    pub online: bool,
     pub verbose: bool,
 }
 
@@ -101,11 +103,19 @@ impl App {
         let cache = files::cache_dir();
         let saved = Arc::new(SavedLookups::open(&cache.join("lookups.sqlite")));
         let email = contact_email(std::env::var("OPENLIBRARY_EMAIL").ok());
-        let library = Arc::new(OpenLibrary::new(
-            Some(saved.clone()),
-            &email,
-            Some(Arc::new(Covers)),
-        ));
+        let local = if options.online {
+            None
+        } else {
+            LocalLibrary::open(&cache.join(LocalLibrary::FOLDER))
+        };
+        if let Some(local) = &local {
+            let (books, date) = (local.books() as f64 / 1e6, local.date());
+            log(format!(
+                "Using the copy of Open Library on this computer: {books:.1} million books, from {date}."
+            ));
+        }
+        let library = OpenLibrary::new(Some(saved.clone()), &email, Some(Arc::new(Covers)));
+        let library = Arc::new(library.with_local(local));
         let token = std::env::var("HARDCOVER_TOKEN")
             .unwrap_or_default()
             .trim()
@@ -154,7 +164,7 @@ impl App {
         if still && let Some(warning) = small_photo(image.rows(), image.cols(), source, count) {
             log(warning);
         }
-        if count > 15 {
+        if count > 15 && self.library.local().is_none() {
             log(format!(
                 "{source}: looking up {count} pieces of text; this may take a few minutes"
             ));

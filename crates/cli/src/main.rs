@@ -38,6 +38,9 @@ struct Args {
     /// don't open a preview window for live video
     #[arg(long)]
     no_window: bool,
+    /// look books up on openlibrary.org even if there is a copy on this computer
+    #[arg(long)]
+    online: bool,
     /// also show text that matched no book
     #[arg(short, long)]
     verbose: bool,
@@ -80,6 +83,7 @@ fn main() -> ExitCode {
         no_guess: args.no_guess,
         no_memory: args.no_memory,
         no_window: args.no_window,
+        online: args.online,
         verbose: args.verbose,
     }) {
         Ok(app) => Arc::new(app),

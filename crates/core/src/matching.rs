@@ -14,6 +14,18 @@ pub const STOPWORDS: [&str; 13] = [
     "a", "an", "the", "of", "and", "in", "to", "on", "for", "by", "with", "at", "from",
 ];
 
+/// Last words of publishers' names, which catalogues sometimes give as an author.
+const PUBLISHERS: [&str; 8] = [
+    "books",
+    "book",
+    "press",
+    "publishing",
+    "publishers",
+    "publications",
+    "classics",
+    "editions",
+];
+
 pub fn is_stopword(word: &str) -> bool {
     STOPWORDS.contains(&word)
 }
@@ -163,10 +175,15 @@ fn author_evidence(name: &[String], title_words: &[String], lines: &[Line]) -> E
     let Some((surname, given)) = name.split_last() else {
         return Evidence::None;
     };
-    if surname.chars().count() <= 2 || title_words.contains(surname) {
+    let surname_only = std::slice::from_ref(surname);
+    // "The Jungle Book" does not name "Campbell Books", nor does the title "Frank Herbert's
+    // Dune" name "Brian Herbert".
+    if surname.chars().count() <= 2
+        || PUBLISHERS.contains(&surname.as_str())
+        || coverage(surname_only, title_words) == 1.0
+    {
         return Evidence::None;
     }
-    let surname_only = std::slice::from_ref(surname);
     let known = [title_words, surname_only].concat();
     let mut verdict = Evidence::None;
     for line in lines {
@@ -236,11 +253,19 @@ pub fn score_match(title: &str, authors: &[String], lines: &[Line]) -> f64 {
     if !author_hit {
         // Without an author, only a distinctive title that accounts for most
         // of the lettering is believable.
-        let distinctive: Vec<&String> = title_words.iter().filter(|w| !is_stopword(w)).collect();
+        let run_together = seen.contains(&joined);
+        // Only words that are on the book: "Supernova (Supernova Saga)" is no better a match
+        // for "SUPERNOVA" than "Supernova" is.
+        let mut distinctive: Vec<&String> = title_words
+            .iter()
+            .filter(|w| !is_stopword(w))
+            .filter(|w| run_together || coverage(std::slice::from_ref(*w), &seen) == 1.0)
+            .collect();
+        distinctive.sort();
+        distinctive.dedup();
         if distinctive.len() < 2 || letters(&distinctive) < 8 || explained < 0.6 {
             return 0.0;
         }
-        let run_together = seen.contains(&joined);
         let exact: Vec<&String> = title_words
             .iter()
             .filter(|w| run_together || seen.contains(w))
@@ -355,6 +380,36 @@ mod tests {
         let title = "Political History of Mid-North India";
         assert_eq!(score_match(title, &by("Shashi Kant"), &lines), 0.0);
         assert!(score_match(title, &by("B. Kant"), &lines) > 0.8);
+    }
+
+    #[test]
+    fn title_lettering_is_not_the_author() {
+        let score = |title, author, texts: &[&str]| {
+            let lines = texts.iter().zip([0.0, 50.0]);
+            let lines: Vec<Line> = lines.map(|(t, y)| line(t, 0.0, y, 300.0, 30.0)).collect();
+            score_match(title, &by(author), &lines)
+        };
+        let jungle = ["The Jungle Book"];
+        assert_eq!(score("In The Jungle", "Campbell Books", &jungle), 0.0);
+        assert!(score("The Jungle Book", "Rudyard Kipling", &jungle) > 0.6);
+        let herbert = ["FRANK", "HERBERT"];
+        assert_eq!(
+            score("Frank Herbert's Dune", "Brian Herbert", &herbert),
+            0.0
+        );
+        assert!(score("Dune", "Frank Herbert", &["DUNE", "FRANK HERBERT"]) > 0.9);
+    }
+
+    #[test]
+    fn only_title_words_on_the_book_count() {
+        let lines = [
+            line("SUPERNOVA", 0.0, 0.0, 300.0, 40.0),
+            line("MEYER", 0.0, 50.0, 90.0, 20.0),
+        ];
+        let title = "Supernova (Supernova Saga)";
+        assert_eq!(score_match("Supernova Supernova", &[], &lines), 0.0);
+        assert!(score_match("Supernova", &by("Marissa Meyer"), &lines) > 0.9);
+        assert_eq!(score_match(title, &by("CL Parker"), &lines), 0.0);
     }
 
     #[test]

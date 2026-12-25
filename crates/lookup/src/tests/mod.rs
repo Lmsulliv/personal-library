@@ -4,6 +4,7 @@ mod asking;
 mod backup;
 mod guessing;
 mod identifying;
+mod local;
 mod network;
 mod remembering;
 mod support;
