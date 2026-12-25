@@ -473,6 +473,57 @@ pub fn combine_boxes(views: &[(Rect, Vec<Find>)], lines: &[Line], cuts: Cuts) ->
         .collect()
 }
 
+/// Part level lines that run on from one standing book to the next, as when the same author is at
+/// the same height on both. There must be a gap between words at every boundary: lettering shared
+/// by a whole set takes no notice of them.
+pub fn part_lines(lines: Vec<Line>, boxes: &[Rect]) -> Vec<Line> {
+    let part = |line: &Line| -> Option<Vec<Line>> {
+        let ([x1, y1, x2, y2], (_, y)) = (line.bbox, line.centre());
+        let middle = |b: &Rect| (b[0] + b[2]) / 2.0;
+        let mut over: Vec<&Rect> = boxes
+            .iter()
+            .filter(|b| b[3] - b[1] > 1.5 * (b[2] - b[0]) && b[1] < y && y < b[3])
+            .filter(|b| x1 < middle(b) && middle(b) < x2)
+            .collect();
+        if line.vertical() || over.len() < 2 {
+            return None;
+        }
+        over.sort_by(|a, b| order(a[0], b[0]));
+        let text: Vec<char> = line.text.chars().collect();
+        let letter = (x2 - x1) / text.len() as f64;
+        let mut cuts = Vec::new();
+        for pair in over.windows(2) {
+            let boundary = (pair[0][2] + pair[1][0]) / 2.0;
+            let off = |&i: &usize| (x1 + (i as f64 + 0.5) * letter - boundary).abs();
+            let gap = (0..text.len())
+                .filter(|&i| text[i] == ' ')
+                .min_by(|a, b| order(off(a), off(b)))?;
+            if off(&gap) > letter {
+                return None;
+            }
+            cuts.push(gap);
+        }
+        let starts = std::iter::once(0).chain(cuts.iter().map(|&i| i + 1));
+        let ends = cuts.iter().copied().chain([text.len()]);
+        starts
+            .zip(ends)
+            .map(|(start, end)| {
+                let words = text.get(start..end).filter(|w| !w.is_empty())?;
+                let (left, right) = (x1 + start as f64 * letter, x1 + end as f64 * letter);
+                Some(Line {
+                    text: words.iter().collect(),
+                    bbox: [left, y1, right, y2],
+                    ..line.clone()
+                })
+            })
+            .collect()
+    };
+    lines
+        .into_iter()
+        .flat_map(|line| part(&line).unwrap_or_else(|| vec![line]))
+        .collect()
+}
+
 /// Give text cut through by the top or bottom of a front cover's box back
 /// to that cover, growing the box. Returns the lines that remain loose.
 fn adopt(loose: Vec<Line>, regions: &mut [Region]) -> Vec<Line> {
@@ -505,6 +556,11 @@ fn adopt(loose: Vec<Line>, regions: &mut [Region]) -> Vec<Line> {
         }
     }
     rest
+}
+
+/// Whether an upright box is too thin to be round a run of spines.
+fn slim(b: Rect) -> bool {
+    b[2] - b[0] <= 0.3 * (b[3] - b[1])
 }
 
 /// Assign text to detected books; cluster whatever falls outside them.
@@ -547,9 +603,12 @@ pub fn group_lines(lines: Vec<Line>, boxes: Vec<Rect>) -> Vec<Region> {
         let vertical: usize = members.iter().filter(|l| l.vertical()).map(chars).sum();
         let sideways = vertical as f64 > 0.6 * all as f64;
         // The detector often draws one box round a run of spines: split it.
-        if sideways && (x2 - x1) > 0.3 * (y2 - y1) {
+        if sideways && !slim(boxes[i]) {
             let columns = cluster(members.clone(), same_spine);
-            if columns.len() > 1 {
+            // Spines are far higher than thick; otherwise it is one book lying flat, with its
+            // text across it.
+            let thick = (x2 - x1) / columns.len() as f64;
+            if columns.len() > 1 && thick < 0.5 * (y2 - y1) {
                 regions.extend(columns.into_iter().map(|c| Region::new(bounds(&c), c)));
                 continue;
             }
@@ -569,13 +628,20 @@ pub fn group_lines(lines: Vec<Line>, boxes: Vec<Rect>) -> Vec<Region> {
         })
         .collect();
     let claims = |i: usize| fits.iter().flatten().filter(|&&f| f == i).count();
+    let mut homes: Vec<(usize, Region)> = Vec::new();
     for (cluster, fit) in clusters.into_iter().zip(&fits) {
-        let bbox = match fit[..] {
-            [i] if claims(i) == 1 && used[i] => boxes[i],
-            _ => bounds(&cluster),
-        };
-        regions.push(Region::new(bbox, cluster));
+        match fit[..] {
+            // Two lines of a title side by side come as two clusters, but a slim box is one book.
+            [i] if used[i] && (claims(i) == 1 || slim(boxes[i])) => {
+                match homes.iter_mut().find(|(home, _)| *home == i) {
+                    Some((_, region)) => region.lines.extend(cluster),
+                    None => homes.push((i, Region::new(boxes[i], cluster))),
+                }
+            }
+            _ => regions.push(Region::new(bounds(&cluster), cluster)),
+        }
     }
+    regions.extend(homes.into_iter().map(|(_, region)| region));
     for r in &mut regions {
         r.lines
             .sort_by(|a, b| order(a.bbox[1], b.bbox[1]).then(order(a.bbox[0], b.bbox[0])));
@@ -723,6 +789,62 @@ mod tests {
         assert_eq!(after(&author, &[("NISTRN", 0.65, 500.0)]), ["SANDERSON"]); // too unsure
         assert_eq!(after(&[], &[("NISTRN", 0.65, 500.0)]), ["NISTRN"]); // better than nothing
         assert_eq!(after(&author, &[]), ["SANDERSON"]);
+    }
+
+    #[test]
+    fn line_that_runs_on_to_the_next_book_is_parted() {
+        let boxes = [[0.0, 0.0, 95.0, 400.0], [100.0, 0.0, 195.0, 400.0]];
+        let parted = |text: &str, x: f64, w: f64, boxes: &[Rect]| -> Vec<(String, Rect)> {
+            part_lines(vec![Line::from_box(text, x, 20.0, w, 30.0)], boxes)
+                .into_iter()
+                .map(|l| (l.text, l.bbox))
+                .collect()
+        };
+        assert_eq!(
+            parted("SANDERSON SANDERSON", 2.0, 190.0, &boxes),
+            [
+                ("SANDERSON".to_string(), [2.0, 20.0, 92.0, 50.0]),
+                ("SANDERSON".to_string(), [102.0, 20.0, 192.0, 50.0]),
+            ]
+        );
+        // Lettering across a set has its gaps anywhere, or none.
+        for text in ["THE GREATER SAGA OF", "WHEELOFTIME"] {
+            assert_eq!(parted(text, 2.0, 190.0, &boxes).len(), 1, "{text}");
+        }
+        // One book's own two words, and a cover, which isn't a standing spine.
+        assert_eq!(parted("GEORGE ELIOT", 2.0, 90.0, &boxes).len(), 1);
+        let covers = [[0.0, 0.0, 95.0, 100.0], [100.0, 0.0, 195.0, 100.0]];
+        assert_eq!(parted("SANDERSON SANDERSON", 2.0, 190.0, &covers).len(), 1);
+    }
+
+    #[test]
+    fn two_leaning_lines_of_one_title_stay_together() {
+        let lines = vec![
+            leaning("THE MARK", 42.0, 150.0, 110.0, 18.0, 84.0),
+            leaning("OF ATHENA", 18.0, 160.0, 110.0, 18.0, 84.0),
+        ];
+        let bbox = [0.0, 0.0, 60.0, 275.0];
+        let regions = group_lines(lines, vec![bbox]);
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        assert_eq!((regions[0].bbox, regions[0].lines.len()), (bbox, 2));
+    }
+
+    #[test]
+    fn book_lying_flat_with_text_across_it_is_not_split() {
+        let across = |text: &str, x: f64| {
+            let quad = [[x + 20.0, 10.0], [x + 20.0, 65.0], [x, 65.0], [x, 10.0]];
+            Line::from_quad(text, quad)
+        };
+        let lines = vec![
+            across("FIRES", 60.0),
+            across("HEAVEN", 85.0),
+            across("Robert", 110.0),
+            across("Jordan", 135.0),
+        ];
+        let bbox = [0.0, 0.0, 246.0, 75.0];
+        let regions = group_lines(lines, vec![bbox]);
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        assert_eq!((regions[0].bbox, regions[0].lines.len()), (bbox, 4));
     }
 
     #[test]

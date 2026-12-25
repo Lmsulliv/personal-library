@@ -86,6 +86,8 @@ camera permission for your terminal or editor.
 4. Books vouch for each other. One-word titles are too common to trust alone, but several
    that fit one author or series confirm each other, and that author's other books are then
    compared with the misread spines nearby.
+   With a copy of Open Library on this computer, words that were run together (`THELOSTHERO`) are
+   then taken apart, and what is still unknown is looked up again.
 5. Images are also read in enlarged, overlapping tiles, so a crowded shelf yields many books. Books
    are looked for at four scales (five in photos of about 3900 pixels or more), and an outline is kept only if enough of the views that could see
    that book agree on it. Outlines round several books, or part of one, are dropped. Faint finds

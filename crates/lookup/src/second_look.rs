@@ -63,9 +63,10 @@ type Label = (Kind, String);
 ///    one series, are no coincidence. That author's other books are then
 ///    compared with whatever is still unrecognised.
 /// 3. Joins a title and author printed as parallel lines on one spine.
-/// 4. Asks the backup catalogue, if any, about books still not found.
-/// 5. Works out which volume is which in a row from one series.
-/// 6. Guesses what is left, from partial text, series and volume numbers,
+/// 4. Takes words apart that were run together, and looks those books up again.
+/// 5. Asks the backup catalogue, if any, about books still not found.
+/// 6. Works out which volume is which in a row from one series.
+/// 7. Guesses what is left, from partial text, series and volume numbers,
 ///    spine colours, and neighbouring books.
 ///
 /// Books remembered from earlier scans vouch too, but more weakly: they only
@@ -139,6 +140,7 @@ impl SecondLook {
         // Everything after this chases the hardest cases, so cap the effort.
         self.stop_at = self.library.requests() + 50;
         let mut found = self.join(found)?;
+        self.respace(&mut found)?;
         self.ask_backup(&mut found);
         if self.guessing {
             self.guess(&mut found, blanks)?;
@@ -365,6 +367,46 @@ impl SecondLook {
                 Some(whole) => whole,
             })
             .collect())
+    }
+
+    /// Look up what is still unknown with run-together words (THELOSTHERO) taken apart.
+    ///
+    /// This comes after books have vouched for each other, because it makes words that may match
+    /// a stranger: ARCHENEMIES is not "Arch Enemies" if its author's other books are here.
+    fn respace(&self, found: &mut [Found]) -> Result<()> {
+        let mut open: Vec<(usize, Region, Vec<String>)> = Vec::new();
+        for (i, (region, book)) in found.iter().enumerate() {
+            if book.is_some() {
+                continue;
+            }
+            let (mut lines, mut parted) = (without_blurbs(region), Vec::new());
+            for line in &mut lines {
+                let before = parted.len();
+                let mut spaced = Vec::new();
+                for word in words(&line.text) {
+                    match self.library.split_word(&word) {
+                        Some(parts) => {
+                            parted.extend(parts.iter().cloned());
+                            spaced.extend(parts);
+                        }
+                        None => spaced.push(word),
+                    }
+                }
+                if parted.len() > before {
+                    line.text = spaced.join(" ");
+                }
+            }
+            if !parted.is_empty() {
+                open.push((i, region.child(region.bbox, lines), parted));
+            }
+        }
+        let answers = all(open.len(), |n| self.library.identify(&open[n].1, 3))?;
+        for ((i, region, parted), book) in open.iter().zip(answers) {
+            if let Some(book) = book.filter(|b| explains(b, region, parted)) {
+                found[*i].1 = Some(book);
+            }
+        }
+        Ok(())
     }
 
     // -- books vouching for each other
@@ -1175,6 +1217,21 @@ fn without_blurbs(region: &Region) -> Vec<Line> {
         .filter(|l| !is_blurb(&l.text))
         .cloned()
         .collect()
+}
+
+/// Whether a book accounts for words that were taken apart, and not for just a few of them:
+/// KEEPEROFTHELOST is not "Lost" by a Keeper. Without an author it also takes a title of three
+/// words or more, in the same order.
+fn explains(book: &Book, region: &Region, parted: &[String]) -> bool {
+    let title = words(&book.title);
+    let known: Vec<String> = [title.clone(), words(&book.authors.join(" "))].concat();
+
+    let all: usize = parted.iter().map(|w| length(w)).sum();
+    let fits = |w: &&String| known.iter().any(|k| fuzz::ratio(w, k) >= 85.0);
+    let explained: usize = parted.iter().filter(fits).map(|w| length(w)).sum();
+    let read = line_words(&region.lines).concat();
+    let in_order = || title.len() >= 3 && fuzz::partial_ratio(&title.concat(), &read) >= 85.0;
+    explained as f64 >= 0.8 * all as f64 && (book.confidence >= 0.8 || in_order())
 }
 
 fn legible(lines: &[Line]) -> bool {

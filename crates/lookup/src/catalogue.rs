@@ -80,6 +80,11 @@ pub trait Catalogue: Send + Sync {
         None
     }
 
+    /// The words that were run together in one (THEHOBBIT); None if there is no telling.
+    fn split_word(&self, _word: &str) -> Option<Vec<String>> {
+        None
+    }
+
     fn identify(&self, region: &Region, tries: usize) -> Identified {
         if let Some(isbn) = &region.isbn
             && let Some(doc) = self
@@ -741,6 +746,10 @@ impl Catalogue for OpenLibrary {
             return local.search(params).map(Arc::new);
         }
         self.desk.get(params, || self.ask(params))
+    }
+
+    fn split_word(&self, word: &str) -> Option<Vec<String>> {
+        self.local.as_ref()?.split(word)
     }
 
     /// Stays at none with a copy on this computer, where there is no need to save effort.

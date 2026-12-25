@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use bookspotter_core::grouping::{
-    Find, combine_boxes, group_lines, join_letters, merge_lines, reread, tiles, whole,
+    Find, combine_boxes, group_lines, join_letters, merge_lines, part_lines, reread, tiles, whole,
 };
 use bookspotter_core::matching::{is_alnum, is_space, valid_isbn};
 use bookspotter_core::{Line, Rect, Region};
@@ -102,7 +102,7 @@ impl Reader {
         let scored = lines.clone();
         let lines = merge_lines(lines);
         let boxes = self.boxes(image, detail, &lines)?;
-        let (lines, boxes) = split_sets(image, lines, boxes)?;
+        let (lines, boxes) = split_sets(image, part_lines(lines, &boxes), boxes)?;
         let mut regions = group_lines(lines, boxes);
         fit_outlines(image, &mut regions)?;
         if detail {

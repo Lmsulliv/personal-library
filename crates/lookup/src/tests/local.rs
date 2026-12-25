@@ -221,6 +221,46 @@ fn local_answers_need_no_network() {
 }
 
 #[test]
+fn words_run_together_are_taken_apart() {
+    let (_folder, library) = library();
+    let split = |word: &str| library.split(word).map(|parts| parts.join(" "));
+    assert_eq!(split("thelosthero").unwrap(), "the lost hero");
+    assert_eq!(split("markofathena").unwrap(), "mark of athena");
+    assert_eq!(split("riordan"), None); // a word as it is
+    assert_eq!(split("thelosthxro"), None); // a part that is no word
+    assert_eq!(split("dune"), None); // too short to be two
+    assert_eq!(split("losthero1"), None);
+}
+
+#[test]
+fn books_are_found_though_spaces_were_missed() {
+    let (_folder, local) = library();
+    let web = FakeWeb::new(|_| (500, json!({})));
+    let library = OpenLibrary::new(None, "", None)
+        .over(web.clone(), Arc::new(FakeClock::default()))
+        .with_local(Some(local));
+    let library: Arc<dyn Catalogue> = Arc::new(library);
+    let title = |texts: &[&str]| {
+        let lines = texts.iter().enumerate();
+        let lines = lines.map(|(i, t)| line(t, 0.0, 40.0 * i as f64, 300.0, 30.0));
+        let found = vec![(region(lines.collect()), None)];
+        let looked = SecondLook::new(library.clone(), false, None, None).look(&found, true, None);
+        looked.unwrap().swap_remove(0).1.map(|b| b.title)
+    };
+    assert_eq!(title(&["THELOSTHERO"]).unwrap(), "The Lost Hero");
+    assert_eq!(
+        title(&["MARKOFATHENA", "RICKRIORDAN"]).unwrap(),
+        "The Mark of Athena"
+    );
+    assert_eq!(title(&["THERESERAQUIN"]), None); // two words may be anyone's
+    assert_eq!(title(&["THERESERAQUIN", "ZOLA"]).unwrap(), "Thérèse Raquin");
+    assert_eq!(title(&["HEROLOSTTHE"]), None); // not in that order
+    assert_eq!(title(&["DUNEOFTHE", "FRANKHERBERT"]), None); // of the what?
+    assert_eq!(title(&["RICKRIORDAN"]), None);
+    assert!(web.sent().is_empty());
+}
+
+#[test]
 fn a_new_index_replaces_the_old_only_when_complete() {
     let (folder, first) = library();
     drop(first);

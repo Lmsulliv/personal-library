@@ -74,6 +74,31 @@ impl Marks {
     }
 }
 
+/// Whether the detector already told the books in a row of titles apart, so that they are no set
+/// with shared artwork: most titles have a box to themselves, and no lettering runs over two.
+fn apart(titles: &[Rect], lines: &[Line], boxes: &[Rect]) -> bool {
+    let middles: Vec<(f64, f64)> = titles
+        .iter()
+        .map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0))
+        .collect();
+    let within = |b: &Rect| {
+        let holds = |&&(x, y): &&(f64, f64)| b[0] < x && x < b[2] && b[1] < y && y < b[3];
+        middles.iter().filter(holds).count()
+    };
+    let own = boxes.iter().filter(|b| within(b) == 1).count();
+    // Lettering shared by a set can be anywhere between the ends of its books.
+    let reach = boxes.iter().filter(|b| within(b) > 0);
+    let (top, foot) = reach.fold((f64::INFINITY, f64::NEG_INFINITY), |(top, foot), b| {
+        (top.min(b[1]), foot.max(b[3]))
+    });
+    let shared = lines.iter().any(|line| {
+        let ([a, _, c, _], (_, y)) = (line.bbox, line.centre());
+        let over = middles.iter().filter(|(x, _)| a < *x && *x < c).count();
+        !line.vertical() && top < y && y < foot && over >= 2
+    });
+    own as f64 > 0.7 * titles.len() as f64 && !shared
+}
+
 /// Boxes of the books in a row of titles, parted at the dark grooves that run
 /// the height of the books between them. Empty if the grooves aren't clear.
 fn split_row(image: &Mat, titles: &[Rect]) -> Result<Vec<Rect>> {
@@ -285,6 +310,9 @@ pub fn split_sets(
     mut boxes: Vec<Rect>,
 ) -> Result<(Vec<Line>, Vec<Rect>)> {
     for titles in title_rows(&lines) {
+        if apart(&titles, &lines, &boxes) {
+            continue;
+        }
         let books = split_row(image, &titles)?;
         let (Some(first), Some(last)) = (books.first(), books.last()) else {
             continue;

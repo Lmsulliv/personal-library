@@ -137,6 +137,27 @@ fn books_already_found_are_left_alone() {
 }
 
 #[test]
+fn separate_books_with_a_level_row_of_words_are_no_set() {
+    // The publisher's name at one height on four thick books, each with a crease in its spine.
+    let mut image = grey(700, 600, 30.0);
+    let boxes: Vec<Rect> = (0..4)
+        .map(|i| 100.0 + 110.0 * f64::from(i))
+        .map(|x| [x, 100.0, x + 100.0, 500.0])
+        .collect();
+    let mut lines = Vec::new();
+    for [x, ..] in &boxes {
+        let left = *x as i32;
+        fill(&mut image, [left, 100, left + 100, 500], 160.0);
+        fill(&mut image, [left + 24, 100, left + 27, 500], 10.0);
+        fill(&mut image, [left + 74, 100, left + 77, 500], 10.0);
+        lines.push(Line::from_box("TOR", x + 35.0, 470.0, 30.0, 15.0));
+        lines.push(Line::from_box("SANDERSON", x + 5.0, 120.0, 90.0, 30.0));
+    }
+    let got = split_sets(&image, lines.clone(), boxes.clone()).unwrap();
+    assert_eq!(got, (lines, boxes));
+}
+
+#[test]
 fn no_grooves_no_split() {
     let boxes = vec![[90.0, 90.0, 590.0, 510.0]];
     let got = split_sets(&grey(700, 600, 200.0), with_saga(titles()), boxes.clone()).unwrap();

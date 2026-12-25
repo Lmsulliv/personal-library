@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result, ensure};
 use bookspotter_core::log;
-use bookspotter_core::matching::{valid_isbn, words};
+use bookspotter_core::matching::{is_alpha, is_stopword, valid_isbn, words};
 use regex::Regex;
 use serde_json::{Value, json};
 use tantivy::collector::TopDocs;
@@ -31,6 +31,12 @@ const VERSION: u64 = 2;
 const POPULARITY: Score = 10.0;
 /// Answers when no limit is given: more than the website's 10, as they cost next to nothing.
 const USUAL: usize = 50;
+/// A word is a common one if at least one in this many books has it in its title or author.
+const COMMON: u64 = 200_000;
+/// The fewest letters that are taken for words run together.
+const RUN: usize = 6;
+/// The most letters in one of those words.
+const LONGEST: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Fields {
@@ -222,6 +228,59 @@ impl LocalLibrary {
     pub fn search(&self, params: Params) -> Result<Vec<Value>, LookupFailed> {
         self.find(params)
             .map_err(|e| LookupFailed(format!("local copy of Open Library: {e:#}")))
+    }
+
+    /// The words that were run together in one, such as "thehobbit": the likeliest way to make it
+    /// up from common words of titles and authors. None if it is a common word itself, or if there
+    /// is no such way.
+    pub(crate) fn split(&self, word: &str) -> Option<Vec<String>> {
+        let letters: Vec<char> = word.chars().collect();
+        if letters.len() < RUN || !is_alpha(word) {
+            return None;
+        }
+        let searcher = self.reader.searcher();
+        let books = searcher.num_docs().max(1);
+        let common = (books / COMMON).max(1);
+        let uses = |word: &str| -> Option<u64> {
+            let [word] = &folded(word)[..] else {
+                return None;
+            };
+            let fields = [self.fields.title, self.fields.author].into_iter();
+            let uses = fields.map(|f| searcher.doc_freq(&Term::from_field_text(f, word)));
+            let uses: u64 = uses.sum::<tantivy::Result<u64>>().ok()?;
+            (uses >= common).then_some(uses)
+        };
+        if uses(word).is_some() {
+            return None;
+        }
+        // For each number of letters, the cost of the best way to make them up, and where its
+        // last word starts. Rare words cost more, and each word costs something.
+        let mut best: Vec<Option<(f64, usize)>> = vec![None; letters.len() + 1];
+        best[0] = Some((0.0, 0));
+        for end in 1..=letters.len() {
+            for start in end.saturating_sub(LONGEST)..end {
+                let Some((before, _)) = best[start] else {
+                    continue;
+                };
+                let part: String = letters[start..end].iter().collect();
+                if end - start < 3 && !is_stopword(&part) {
+                    continue; // nearly every pair of letters is a word somewhere
+                }
+                let Some(uses) = uses(&part) else { continue };
+                let cost = before + 2.0 + (books as f64 / uses as f64).ln().max(0.0);
+                if best[end].is_none_or(|(least, _)| cost < least) {
+                    best[end] = Some((cost, start));
+                }
+            }
+        }
+        let (mut parts, mut end) = (Vec::new(), letters.len());
+        while end > 0 {
+            let (_, start) = best[end]?;
+            parts.push(letters[start..end].iter().collect());
+            end = start;
+        }
+        parts.reverse();
+        Some(parts)
     }
 
     fn find(&self, params: Params) -> Result<Vec<Value>> {
