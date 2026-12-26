@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use anyhow::{Context, Result};
 use bookspotter_core::grouping::{area, common, title_rows};
-use bookspotter_core::{Line, Rect, Region};
+use bookspotter_core::{Line, Quad, Rect, Region};
 use opencv::core::{BORDER_REPLICATE, Mat, Size, Vec3f};
 use opencv::{core, imgproc, prelude::*};
 
@@ -454,14 +454,17 @@ fn edge(
 }
 
 /// Four corners for a book: a cover's sides, or a spine's ends, moved to the
-/// nearest long straight edge. Sides without a clear edge stay put.
-fn snap(image: &Mat, [x1, y1, x2, y2]: Rect, cover: bool) -> Result<[[f64; 2]; 4]> {
+/// nearest long straight edge. Sides without a clear edge stay put. None if the book is
+/// outside the image.
+fn snap(image: &Mat, [x1, y1, x2, y2]: Rect, cover: bool) -> Result<Option<Quad>> {
     let margin = MARGIN as f64;
     let (sx, sy) = ((x2 - x1) / BOOK as f64, (y2 - y1) / BOOK as f64);
     let (left, top) = (x1 - margin * sx, y1 - margin * sy);
     let (x0, y0) = ((left as i64 - 8).max(0), (top as i64 - 8).max(0));
     let ends = [(x2 + margin * sx) as i64 + 9, (y2 + margin * sy) as i64 + 9];
-    let view = part(image, [x0, y0, ends[0], ends[1]])?.context("a book outside the image")?;
+    let Some(view) = part(image, [x0, y0, ends[0], ends[1]])? else {
+        return Ok(None);
+    };
     // A copy, so that the blur doesn't look beyond the part.
     let mut view = view.try_clone()?;
     if sx.max(sy) > 2.0 {
@@ -517,15 +520,17 @@ fn snap(image: &Mat, [x1, y1, x2, y2]: Rect, cover: bool) -> Result<[[f64; 2]; 4
     }
     let size = (PATCH - 1) as f64;
     // clockwise from the top left
-    Ok([(0, 2), (1, 2), (1, 3), (0, 3)].map(|(side, end)| {
+    let corners = [(0, 2), (1, 2), (1, 3), (0, 3)].map(|(side, end)| {
         let ([a, a2], [b, b2]) = (sides[side], sides[end]);
         let (m, n) = ((a2 - a) / size, (b2 - b) / size);
         let x = (a + m * b) / (1.0 - m * n);
         [left + sx * x, top + sy * (b + n * x)]
-    }))
+    });
+    Ok(Some(corners))
 }
 
-/// Tighten each region's box to its book, and set its corners.
+/// Tighten each region's box to its book, and set its corners. A box outside the image stays as
+/// it is, so that it can't fail the whole photo.
 pub fn fit_outlines(image: &Mat, regions: &mut [Region]) -> Result<()> {
     let mut boxes: Vec<Rect> = regions.iter().map(|r| r.bbox).collect();
     let met = neighbours_meet(&mut boxes);
@@ -536,7 +541,9 @@ pub fn fit_outlines(image: &Mat, regions: &mut [Region]) -> Result<()> {
             continue;
         }
         let cover = wide.max(tall) < 1.7 * wide.min(tall) && !met.contains(&true);
-        let mut corners = snap(image, bbox, cover)?;
+        let Some(mut corners) = snap(image, bbox, cover)? else {
+            continue;
+        };
         if !cover {
             // Ends are close to level; spines lean as their lettering does.
             let [a, b, c, d] = corners;
@@ -591,5 +598,36 @@ fn lean(corners: &mut [[f64; 2]; 4], lines: &[Line], upright: bool) {
         corners
             .iter_mut()
             .for_each(|c| c[across] += slope * (c[along] - middle));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencv::core::{CV_8UC3, Point, Scalar};
+
+    #[test]
+    fn a_box_outside_the_image_is_kept_as_it_is() {
+        let mut image =
+            Mat::new_rows_cols_with_default(600, 800, CV_8UC3, Scalar::all(40.0)).unwrap();
+        let book = core::Rect::from_points(Point::new(300, 100), Point::new(360, 500));
+        imgproc::rectangle(&mut image, book, Scalar::all(220.0), imgproc::FILLED, 8, 0).unwrap();
+        let outside = [
+            [1151.0, 100.0, 1284.0, 123.0], // to the right
+            [100.0, -838.0, 188.0, -820.0], // above
+            [-400.0, 100.0, -340.0, 500.0], // to the left
+            [300.0, 1000.0, 500.0, 1200.0], // below, and shaped like a cover
+        ];
+        let mut regions: Vec<Region> = outside
+            .into_iter()
+            .chain([[296.0, 104.0, 364.0, 496.0]])
+            .map(|bbox| Region::new(bbox, vec![]))
+            .collect();
+        fit_outlines(&image, &mut regions).unwrap();
+        for (region, bbox) in regions.iter().zip(outside) {
+            assert_eq!((region.bbox, region.corners), (bbox, None));
+        }
+        // The others are still fitted.
+        assert!(regions[4].corners.is_some());
     }
 }

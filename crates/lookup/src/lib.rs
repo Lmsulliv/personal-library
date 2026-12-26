@@ -2,6 +2,7 @@
 
 pub mod catalogue;
 pub mod dump;
+mod gap;
 pub mod local;
 pub mod memory;
 mod row;

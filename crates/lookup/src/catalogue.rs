@@ -85,6 +85,11 @@ pub trait Catalogue: Send + Sync {
         None
     }
 
+    /// Whether a word is a real one, and not misread letters. True if there is no telling.
+    fn is_word(&self, _word: &str) -> bool {
+        true
+    }
+
     /// Books with at least two of these words (or the only one), or words spelled much like them, in
     /// their title or author. Empty if the catalogue can't search that way.
     fn misread(&self, _words: &[String]) -> Result<Vec<Value>, LookupFailed> {
@@ -759,6 +764,12 @@ impl Catalogue for OpenLibrary {
 
     fn split_word(&self, word: &str) -> Option<Vec<String>> {
         self.local.as_ref()?.split(word)
+    }
+
+    fn is_word(&self, word: &str) -> bool {
+        self.local
+            .as_ref()
+            .is_none_or(|local| local.is_common(word))
     }
 
     fn misread(&self, words: &[String]) -> Result<Vec<Value>, LookupFailed> {

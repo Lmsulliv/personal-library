@@ -19,6 +19,7 @@ use regex::Regex;
 use crate::catalogue::{
     all, book as entry, books, distinct, editions, is_author, length, queries, strings, title,
 };
+use crate::gap::{Gap, gaps};
 use crate::{Catalogue, LookupFailed, Memory, Scene, row};
 
 type Result<T> = std::result::Result<T, LookupFailed>;
@@ -796,12 +797,28 @@ impl SecondLook {
     // -- guessing
 
     fn guess(&self, found: &mut [Found], blanks: bool) -> Result<()> {
+        self.rename(found)?;
         let sure: Vec<(Region, Book)> = found
             .iter()
             .filter_map(|(r, b)| Some((r.clone(), b.clone()?)))
             .collect();
         let mut taken: HashSet<String> = sure.iter().map(|(_, b)| b.key.clone()).collect();
-        for (region, book) in found.iter_mut().filter(|(_, b)| b.is_none()) {
+        let is_word = |w: &str| self.library.is_word(w);
+        // Gaps are judged by what was known before any of this guessing.
+        let before = found.to_vec();
+        for (i, (region, book)) in found.iter_mut().enumerate() {
+            if book.as_ref().is_some_and(|b| !b.is_guess()) {
+                continue;
+            }
+            let gaps = if region.isbn.is_none() {
+                gaps(i, &before)
+            } else {
+                Vec::new()
+            };
+            if let Some(guess) = book {
+                self.back_guess(guess, region, &gaps, &mut taken)?;
+                continue;
+            }
             let near = neighbours(region, &sure);
             // Not merely a patch of a book that is already known.
             let apart = !sure
@@ -810,18 +827,134 @@ impl SecondLook {
             if legible(&region.lines) {
                 *book = self.by_volume(region, &near, &taken)?;
                 if book.is_none() {
-                    *book = self.misread(&without_blurbs(region), true)?;
+                    *book = self.missing(&gaps, &taken, |gap, volumes| {
+                        gap.by_text(volumes, &without_blurbs(region))
+                    })?;
+                } else if let Some((gap, b)) = wanted(&gaps, book) {
+                    gap.back(b);
                 }
                 if book.is_none() {
-                    *book = self.by_text(region, &near)?;
+                    let lines = without_blurbs(region);
+                    *book = self.misread(&lines, true)?;
+                    if book.is_none() {
+                        *book = self.by_text(region, &near)?;
+                    }
+                    if let Some((gap, b)) = wanted(&gaps, book) {
+                        gap.back(b);
+                    } else {
+                        // A book that has nothing to do with those around it is less likely
+                        // than the one missing between them, unless much of its text was read.
+                        let missing = self
+                            .missing(&gaps, &taken, |gap, vs| gap.by_order(vs, &lines, is_word))?;
+                        let related = |b: &Book, m: &Book| !labels(b).is_disjoint(&labels(m));
+                        if let Some(m) = missing
+                            && !book.as_ref().is_some_and(|b| related(b, &m))
+                        {
+                            *book = Some(m);
+                        }
+                    }
                 }
                 if book.is_none() && apart && only_series(region, &near) {
                     *book = self.by_position(region, &sure, &taken)?;
                 }
             } else if blanks && region.isbn.is_none() && apart {
-                *book = self.by_position(region, &sure, &taken)?;
+                *book = self.missing(&gaps, &taken, |gap, volumes| {
+                    gap.by_order(volumes, &[], is_word)
+                })?;
+                if book.is_none() {
+                    *book = self.by_position(region, &sure, &taken)?;
+                }
+            }
+            if let Some(guess) = book
+                && let Some(gap) = gaps.iter().find(|gap| gap.vague(guess))
+            {
+                self.place(guess, region, gap, &mut taken)?;
             }
             taken.extend(book.as_ref().map(|b| b.key.clone()));
+        }
+        Ok(())
+    }
+
+    /// Tell the later volumes of a series from the first, if that has the name of the series: every
+    /// spine may show that, so a "first" volume just where #4 is missing is #4.
+    fn rename(&self, found: &mut [Found]) -> Result<()> {
+        let mut taken: HashSet<String> = found
+            .iter()
+            .filter_map(|(_, b)| Some(b.as_ref()?.key.clone()))
+            .collect();
+        let before = found.to_vec();
+        for (i, (region, book)) in found.iter_mut().enumerate() {
+            let Some(book) = book.as_mut().filter(|b| !b.is_guess()) else {
+                continue;
+            };
+            if region.isbn.is_some() {
+                continue;
+            }
+            let gaps = gaps(i, &before);
+            if let Some(gap) = gaps.iter().find(|gap| gap.certain() && gap.vague(book)) {
+                self.place(book, region, gap, &mut taken)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The first book that `pick` finds among the volumes missing from some gap.
+    fn missing(
+        &self,
+        gaps: &[Gap],
+        taken: &HashSet<String>,
+        pick: impl Fn(&Gap, &[Book]) -> Option<Book>,
+    ) -> Result<Option<Book>> {
+        for gap in gaps {
+            let mut volumes = Vec::new();
+            for &n in &gap.numbers {
+                volumes.extend(self.volume(&gap.key, n, taken)?);
+            }
+            if let Some(book) = pick(gap, &volumes) {
+                return Ok(Some(book));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Compare an earlier guess with the volumes missing where it stands.
+    fn back_guess(
+        &self,
+        guess: &mut Book,
+        region: &Region,
+        gaps: &[Gap],
+        taken: &mut HashSet<String>,
+    ) -> Result<()> {
+        if let Some(gap) = gaps.iter().find(|gap| gap.vague(guess)) {
+            self.place(guess, region, gap, taken)?;
+        } else if own_text(guess)
+            && let Some(gap) = gaps.iter().find(|gap| gap.wants(guess))
+        {
+            gap.back(guess);
+        }
+        Ok(())
+    }
+
+    /// Replace a book of which only the series is known by the volume missing where it stands.
+    fn place(
+        &self,
+        guess: &mut Book,
+        region: &Region,
+        gap: &Gap,
+        taken: &mut HashSet<String>,
+    ) -> Result<()> {
+        let lines = without_blurbs(region);
+        let others: HashSet<String> = taken.iter().filter(|k| **k != guess.key).cloned().collect();
+        let found = self.missing(std::slice::from_ref(gap), &others, |gap, volumes| {
+            let by_text = gap.by_text(volumes, &lines);
+            by_text.or_else(|| {
+                gap.by_order(volumes, &lines, |w| self.library.is_word(w))
+                    .filter(|_| gap.sure())
+            })
+        })?;
+        if let Some(found) = found {
+            taken.insert(found.key.clone());
+            *guess = found;
         }
         Ok(())
     }
@@ -1117,26 +1250,10 @@ impl SecondLook {
 
         if let (Some((_, p)), Some((_, n))) = (left.first(), right.first()) {
             for s in &p.series {
-                let (Some(other), Some(this)) = (position(n, &s.key), whole(&s.position)) else {
+                if position(n, &s.key).is_none() || whole(&s.position).is_none() {
                     continue;
-                };
-                let mut missing = Vec::new();
-                for v in this.min(other) + 1..this.max(other) {
-                    missing.extend(self.volume(&s.key, v, taken)?);
                 }
-                let share = round_to(0.6 / missing.len().max(1) as f64, 2);
-                return Ok(missing.into_iter().next().map(|book| Book {
-                    confidence: share,
-                    isbn: None,
-                    reason: format!(
-                        "title not legible; #{} of {} would fit between \"{}\" and \"{}\"",
-                        position(&book, &s.key).unwrap_or_default(),
-                        s.name,
-                        p.title,
-                        n.title
-                    ),
-                    ..book
-                }));
+                return Ok(None); // what may be missing between them has been tried
             }
         }
 
@@ -1176,10 +1293,10 @@ impl SecondLook {
                     }
                     continue;
                 }
-                // Extend a run (#11, #12, ...) or a set with matching spines.
+                // Extend a run (#11, #12, ...) that was read, not guessed from its order, or a set with matching spines.
                 let run = side
                     .get(1)
-                    .is_some_and(|(_, b)| position(b, &s.key) == Some(at - step));
+                    .is_some_and(|(_, b)| own_text(b) && position(b, &s.key) == Some(at - step));
                 if across
                     && (run || similar >= LOOKALIKE)
                     && let Some(book) = self.volume(&s.key, at + step, taken)?
@@ -1275,7 +1392,7 @@ fn whole(text: &str) -> Option<i64> {
 }
 
 /// Which volume of this series a book is, if that is a whole number.
-fn position(book: &Book, key: &str) -> Option<i64> {
+pub(crate) fn position(book: &Book, key: &str) -> Option<i64> {
     book.series
         .iter()
         .filter(|s| s.key == key)
@@ -1287,6 +1404,12 @@ fn series_name<'a>(book: &'a Book, key: &str) -> Option<&'a str> {
         .iter()
         .find(|s| s.key == key)
         .map(|s| s.name.as_str())
+}
+
+/// The guess and the gap it would fill, if it is a volume missing from one of these.
+fn wanted<'a>(gaps: &'a [Gap], book: &'a mut Option<Book>) -> Option<(&'a Gap, &'a mut Book)> {
+    let book = book.as_mut()?;
+    Some((gaps.iter().find(|gap| gap.wants(book))?, book))
 }
 
 fn volume_unknown(book: &Book, key: &str) -> bool {
@@ -1337,7 +1460,7 @@ fn longest_line(region: &Region) -> &Line {
 }
 
 /// The words of a book's authors and series.
-fn names_on(book: &Book) -> Vec<String> {
+pub(crate) fn names_on(book: &Book) -> Vec<String> {
     book.authors
         .iter()
         .chain(book.series.iter().map(|s| &s.name))
@@ -1503,17 +1626,19 @@ fn only_series(region: &Region, near: &[&Book]) -> bool {
         .any(|n| !n.series.is_empty() && coverage(&seen, &names_on(n)) >= 0.75)
 }
 
+/// Whether a book was recognised from its own text, and not from what stands beside it.
+pub(crate) fn own_text(book: &Book) -> bool {
+    !book.is_guess()
+        || book.reason.starts_with("partly matches")
+        || book.reason.starts_with("spine shows volume")
+}
+
 /// Raise guesses that stand beside other books of the same series, or
 /// less so by the same author where Open Library lists no series.
 ///
 /// Only books recognised from their own text count as support. A guess
 /// made from its neighbours can gain from them, but not vouch for them.
 pub(crate) fn reinforce(out: &mut [Found]) {
-    let own_text = |b: &Book| {
-        !b.is_guess()
-            || b.reason.starts_with("partly matches")
-            || b.reason.starts_with("spine shows volume")
-    };
     let found = out.to_vec();
     let sets: Vec<IndexMap<&str, &str>> = found
         .iter()

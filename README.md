@@ -112,7 +112,10 @@ camera permission for your terminal or editor.
    - a series name (or its author) plus a volume number on the spine
    - partly legible text that fits a book by the same author, in the same series, or on a
      similar subject to its neighbours
-   - its place on the shelf: a missing volume between two others, or the next one in a run
+   - its place on the shelf: the volume missing from a run (#1, #2, ?, #4), or the next one in it. The
+     longer the run, the surer. What can be read on the spine then only has to resemble that title,
+     and one odd word doesn't rule it out, but several do
+     (misread letters don't count). A book that shows only the name of its series is placed the same way
    - colours that closely match the book beside it: the next volume, or another copy
    - colours of the catalogue's cover picture, only to settle close calls
 

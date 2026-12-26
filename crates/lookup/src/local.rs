@@ -21,7 +21,7 @@ use tantivy::schema::{
 };
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use tantivy::{
-    DocId, Index, IndexReader, ReloadPolicy, Score, SegmentReader, TantivyDocument, Term,
+    DocId, Index, IndexReader, ReloadPolicy, Score, Searcher, SegmentReader, TantivyDocument, Term,
 };
 
 use crate::LookupFailed;
@@ -283,6 +283,23 @@ impl LocalLibrary {
             .map_err(|e| LookupFailed(format!("local copy of Open Library: {e:#}")))
     }
 
+    /// Whether a word is a common one in titles and authors, and so not just misread letters.
+    pub(crate) fn is_common(&self, word: &str) -> bool {
+        let searcher = self.reader.searcher();
+        let common = (searcher.num_docs() / COMMON).max(1);
+        self.uses(&searcher, word).is_some_and(|n| n >= common)
+    }
+
+    /// How many titles and authors have a word.
+    fn uses(&self, searcher: &Searcher, word: &str) -> Option<u64> {
+        let [word] = &folded(word)[..] else {
+            return None;
+        };
+        let fields = [self.fields.title, self.fields.author].into_iter();
+        let uses = fields.map(|f| searcher.doc_freq(&Term::from_field_text(f, word)));
+        uses.sum::<tantivy::Result<u64>>().ok()
+    }
+
     /// The words that were run together in one, such as "thehobbit": the likeliest way to make it
     /// up from common words of titles and authors. None if it is a common word itself, or if there
     /// is no such way.
@@ -294,15 +311,7 @@ impl LocalLibrary {
         let searcher = self.reader.searcher();
         let books = searcher.num_docs().max(1);
         let common = (books / COMMON).max(1);
-        let uses = |word: &str| -> Option<u64> {
-            let [word] = &folded(word)[..] else {
-                return None;
-            };
-            let fields = [self.fields.title, self.fields.author].into_iter();
-            let uses = fields.map(|f| searcher.doc_freq(&Term::from_field_text(f, word)));
-            let uses: u64 = uses.sum::<tantivy::Result<u64>>().ok()?;
-            (uses >= common).then_some(uses)
-        };
+        let uses = |word: &str| self.uses(&searcher, word).filter(|&n| n >= common);
         if uses(word).is_some() {
             return None;
         }

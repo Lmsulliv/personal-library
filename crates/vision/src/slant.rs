@@ -112,6 +112,14 @@ impl View {
         (line.tilt() - self.lean).abs() < STRAIGHT
     }
 
+    /// Whether this picture shows a line, given as it is on this picture. Straightened ones show
+    /// only a part of the photo.
+    fn shows(&self, line: &Line) -> bool {
+        let ((x, y), size) = (line.centre(), &self.image);
+        let (w, h) = (f64::from(size.cols()), f64::from(size.rows()));
+        (0.0..w).contains(&x) && (0.0..h).contains(&y)
+    }
+
     /// Where a point of the photo is on this picture.
     fn place(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let (sin, cos) = self.lean.sin_cos();
@@ -180,7 +188,7 @@ impl View {
 }
 
 /// Decide for each line on which view its book is seen best: the one with the smallest box round
-/// it. The first view is the photo itself.
+/// it, or else the one with the closest lean that shows it. The first view is the photo itself.
 pub fn best_views(lines: &[Line], views: &[View]) -> Vec<usize> {
     let on: Vec<Vec<Line>> = views
         .iter()
@@ -221,6 +229,7 @@ pub fn best_views(lines: &[Line], views: &[View]) -> Vec<usize> {
             None if tells => {
                 let off = |v: &usize| (views[*v].lean - line.tilt()).abs();
                 (0..views.len())
+                    .filter(|&v| views[v].shows(&on[v][i]))
                     .min_by(|a, b| off(a).total_cmp(&off(b)))
                     .unwrap_or(0)
             }
@@ -376,6 +385,22 @@ mod tests {
             (straight[2] - straight[0] - 40.0).abs() < 1.0,
             "{straight:?}"
         );
+    }
+
+    #[test]
+    fn a_line_goes_only_to_a_view_that_shows_it() {
+        // Straight enough for the photo, but closer to the lean of the other view.
+        let lines = [
+            title("MIDDLEMARCH", [200.0, 800.0], 0.085),
+            title("THE NEW TESTAMENT", [1300.0, 200.0], 0.053),
+            title("THE OLD TESTAMENT", [260.0, 800.0], 0.053),
+        ];
+        let photo = photo();
+        let leaning = View::straighten(&photo, &lines, 0.085).unwrap().unwrap();
+        let far = leaning.enter(&lines[1]).centre();
+        assert!(far.0 > f64::from(leaning.image.cols()), "{far:?}");
+        let views = [View::plain(photo, vec![]), leaning];
+        assert_eq!(best_views(&lines, &views), [1, 0, 1]);
     }
 
     #[test]

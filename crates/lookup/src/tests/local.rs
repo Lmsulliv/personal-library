@@ -233,6 +233,13 @@ fn words_run_together_are_taken_apart() {
 }
 
 #[test]
+fn words_are_told_from_misread_letters() {
+    let (_folder, library) = library();
+    assert!(library.is_common("athena") && library.is_common("riordan"));
+    assert!(!library.is_common("athxna"));
+}
+
+#[test]
 fn books_are_found_though_spaces_were_missed() {
     let (_folder, local) = library();
     let web = FakeWeb::new(|_| (500, json!({})));
