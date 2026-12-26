@@ -9,15 +9,15 @@ use std::time::{Duration, Instant};
 use bookspotter_core::fuzz;
 use bookspotter_core::grouping::{bounds, overlap, shared};
 use bookspotter_core::matching::{
-    bare, coverage, digit, identity, is_alpha, is_blurb, is_stopword, likeness, line_words,
-    shown_title, words,
+    Resemblance, bare, coverage, digit, identity, is_alpha, is_blurb, is_stopword, likeness,
+    line_words, resemblance, shown_title, words,
 };
 use bookspotter_core::{Book, Found, Line, Rect, Region, alike, log, round_to};
 use indexmap::IndexMap;
 use regex::Regex;
 
 use crate::catalogue::{
-    all, book as entry, books, distinct, editions, length, queries, strings, title,
+    all, book as entry, books, distinct, editions, is_author, length, queries, strings, title,
 };
 use crate::{Catalogue, LookupFailed, Memory, Scene, row};
 
@@ -64,9 +64,10 @@ type Label = (Kind, String);
 ///    compared with whatever is still unrecognised.
 /// 3. Joins a title and author printed as parallel lines on one spine.
 /// 4. Takes words apart that were run together, and looks those books up again.
-/// 5. Asks the backup catalogue, if any, about books still not found.
-/// 6. Works out which volume is which in a row from one series.
-/// 7. Guesses what is left, from partial text, series and volume numbers,
+/// 5. Looks for books that are spelled much like text with misread letters.
+/// 6. Asks the backup catalogue, if any, about books still not found.
+/// 7. Works out which volume is which in a row from one series.
+/// 8. Guesses what is left, from partial text, series and volume numbers,
 ///    spine colours, and neighbouring books.
 ///
 /// Books remembered from earlier scans vouch too, but more weakly: they only
@@ -141,6 +142,7 @@ impl SecondLook {
         self.stop_at = self.library.requests() + 50;
         let mut found = self.join(found)?;
         self.respace(&mut found)?;
+        self.respell(&mut found)?;
         self.ask_backup(&mut found);
         if self.guessing {
             self.guess(&mut found, blanks)?;
@@ -234,7 +236,7 @@ impl SecondLook {
                 let with: Vec<(usize, Rect)> = members
                     .iter()
                     .chain([&i])
-                    .map(|&j| (j, out[j].0.bbox))
+                    .map(|&j| (j, out[j].0.straight()))
                     .collect();
                 let (rows, _) = row::rows(&with);
                 let row = rows
@@ -254,7 +256,8 @@ impl SecondLook {
                     });
                 }
             }
-            let boxes: Vec<(usize, Rect)> = members.iter().map(|&i| (i, out[i].0.bbox)).collect();
+            let boxes: Vec<(usize, Rect)> =
+                members.iter().map(|&i| (i, out[i].0.straight())).collect();
             let (rows, upright) = row::rows(&boxes);
             for row in rows {
                 // Looking similar isn't enough to join a row at its end.
@@ -407,6 +410,83 @@ impl SecondLook {
             }
         }
         Ok(())
+    }
+
+    /// Look for books whose title and author are spelled much like what is still unknown. Only a
+    /// copy of the catalogue on this computer can be searched for that.
+    fn respell(&self, found: &mut [Found]) -> Result<()> {
+        let open = |(i, (region, book)): (usize, &Found)| {
+            (book.is_none() && region.isbn.is_none()).then(|| (i, without_blurbs(region)))
+        };
+        let open: Vec<(usize, Vec<Line>)> = found.iter().enumerate().filter_map(open).collect();
+        let answers = all(open.len(), |n| {
+            let lines = &open[n].1;
+            let mut book = self.misread(lines, false)?;
+            // Two books may have been taken for one.
+            for line in lines.iter().filter(|_| lines.len() > 1) {
+                if book.is_none() && letters_on(line) >= 14 {
+                    book = self.misread(std::slice::from_ref(line), false)?;
+                }
+            }
+            Ok(book)
+        })?;
+        for ((i, _), book) in open.iter().zip(answers) {
+            found[*i].1 = book;
+        }
+        Ok(())
+    }
+
+    /// The book that some lines with misread letters are from. With `guess`, also if only its
+    /// title fits, which other books may have too.
+    fn misread(&self, lines: &[Line], guess: bool) -> Result<Option<Book>> {
+        let mut wanted = Vec::new();
+        for word in line_words(lines).into_iter().filter(|w| is_alpha(w)) {
+            wanted.extend(self.library.split_word(&word).unwrap_or_default());
+            wanted.push(word);
+        }
+        wanted.retain(|w| length(w) >= 4 && !is_stopword(w));
+        let wanted = distinct(wanted);
+        if wanted.len() < if guess { 1 } else { 2 } {
+            return Ok(None);
+        }
+        // Each with how well it fits, and that with something added for many editions: entries with
+        // mistakes in them, and lesser books of the same name, have few.
+        let mut close: Vec<(f64, Resemblance, Book)> = Vec::new();
+        let docs = self.library.misread(&wanted)?;
+        for doc in docs.iter().filter(|d| title(d).is_some()) {
+            let book = entry(doc, 0.0);
+            if let Some(r) = resemblance(&book.title, &book.authors, lines)
+                && (r.sure || guess && r.likely)
+            {
+                close.push((r.alike + 1.5 * (1.0 + editions(doc)).ln(), r, book));
+            }
+        }
+        close.sort_by(|(a, p, _), (b, q, _)| (q.author.cmp(&p.author)).then(b.total_cmp(a)));
+        let Some((_, best, book)) = close.first().cloned() else {
+            return Ok(None);
+        };
+        let rival = |(_, r, b): &(f64, Resemblance, Book)| {
+            r.author == best.author
+                && r.alike > best.alike - 3.0
+                && fuzz::ratio(&bare(&b.title), &bare(&book.title)) < 80.0
+        };
+        if close.iter().any(rival) || !best.author && is_author(&*self.library, &book.title)? {
+            return Ok(None);
+        }
+        if guess {
+            return Ok(Some(Book {
+                confidence: round_to((best.alike / 100.0 - 0.4).min(0.6), 2),
+                isbn: None,
+                reason: "partly matches the text".into(),
+                ..book
+            }));
+        }
+        let read = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>();
+        Ok(Some(Book {
+            confidence: round_to((best.alike / 100.0 - 0.15).min(0.79), 2),
+            basis: format!("some letters were misread: \"{}\"", read.join(" / ")),
+            ..book
+        }))
     }
 
     // -- books vouching for each other
@@ -724,9 +804,14 @@ impl SecondLook {
         for (region, book) in found.iter_mut().filter(|(_, b)| b.is_none()) {
             let near = neighbours(region, &sure);
             // Not merely a patch of a book that is already known.
-            let apart = !sure.iter().any(|(r, _)| shared(region.bbox, r.bbox) > 0.3);
+            let apart = !sure
+                .iter()
+                .any(|(r, _)| shared(region.straight(), r.straight()) > 0.3);
             if legible(&region.lines) {
                 *book = self.by_volume(region, &near, &taken)?;
+                if book.is_none() {
+                    *book = self.misread(&without_blurbs(region), true)?;
+                }
                 if book.is_none() {
                     *book = self.by_text(region, &near)?;
                 }
@@ -1001,19 +1086,22 @@ impl SecondLook {
         sure: &[(Region, Book)],
         taken: &HashSet<String>,
     ) -> Result<Option<Book>> {
-        let a = region.bbox;
+        let a = region.straight();
         let across = a[3] - a[1] >= a[2] - a[0]; // upright books have neighbours left and right
         let (lo, hi, s1, s2) = row::axes(across);
         let (thick, mid) = (a[hi] - a[lo], (a[lo] + a[hi]) / 2.0);
-        let beside = |r: &Region| overlap(a[s1], a[s2], r.bbox[s1], r.bbox[s2]) > 0.5;
+        let beside = |r: &Region| {
+            let b = r.straight();
+            overlap(a[s1], a[s2], b[s1], b[s2]) > 0.5
+        };
         let row = sure.iter().filter(|(r, _)| beside(r));
-        let place = |r: &Region| (r.bbox[lo] + r.bbox[hi]) / 2.0;
+        let place = |r: &Region| (r.straight()[lo] + r.straight()[hi]) / 2.0;
         let mut left: Vec<&(Region, Book)> = row.clone().filter(|(r, _)| place(r) < mid).collect();
         left.sort_by(|(p, _), (q, _)| place(q).total_cmp(&place(p)));
         let mut right: Vec<&(Region, Book)> = row.filter(|(r, _)| place(r) > mid).collect();
         right.sort_by(|(p, _), (q, _)| place(p).total_cmp(&place(q)));
-        let gap_left = |r: &Region| a[lo] - r.bbox[hi];
-        let gap_right = |r: &Region| r.bbox[lo] - a[hi];
+        let gap_left = |r: &Region| a[lo] - r.straight()[hi];
+        let gap_right = |r: &Region| r.straight()[lo] - a[hi];
         if left
             .first()
             .is_some_and(|(r, _)| gap_left(r) >= 3.0 * thick)
@@ -1057,7 +1145,7 @@ impl SecondLook {
         for (side, step) in [(&left, 1), (&right, -1)] {
             if let Some((r, _)) = side.first() {
                 let gap = if step == 1 { gap_left(r) } else { gap_right(r) };
-                let ratio = (r.bbox[hi] - r.bbox[lo]) / thick.max(1.0);
+                let ratio = (r.straight()[hi] - r.straight()[lo]) / thick.max(1.0);
                 if gap < 0.6 * thick && 0.5 < ratio && ratio < 2.0 {
                     beside.push((side, step, alike(region.look.as_ref(), r.look.as_ref())));
                 }
@@ -1238,6 +1326,10 @@ fn legible(lines: &[Line]) -> bool {
     line_words(lines)
         .iter()
         .any(|w| length(w) >= 4 && is_alpha(w))
+}
+
+fn letters_on(line: &Line) -> usize {
+    words(&line.text).iter().map(|w| length(w)).sum()
 }
 
 fn longest_line(region: &Region) -> &Line {
@@ -1441,7 +1533,7 @@ pub(crate) fn reinforce(out: &mut [Found]) {
                 let beside: Vec<usize> = todo
                     .iter()
                     .copied()
-                    .filter(|&j| side_by_side(found[i].0.bbox, found[j].0.bbox))
+                    .filter(|&j| side_by_side(found[i].0.straight(), found[j].0.straight()))
                     .collect();
                 todo.retain(|j| !beside.contains(j));
                 edge.extend(beside);

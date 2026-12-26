@@ -1,12 +1,19 @@
 //! The data that passes between the parts of the program.
 
 use std::collections::BTreeSet;
+use std::f64::consts::FRAC_PI_2;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// An upright box: left, top, right, bottom, in pixels of the whole image.
 pub type Rect = [f64; 4];
+
+/// Four corners, clockwise from the top left of what they are round.
+pub type Quad = [[f64; 2]; 4];
+
+/// Text or books that are turned less than this (in radians, 4.6 degrees) count as straight.
+pub const STRAIGHT: f64 = 0.08;
 
 /// Colour signature of a book: a histogram that sums to 1.
 pub type Look = Arc<[f32]>;
@@ -70,6 +77,56 @@ impl Line {
         let [x1, y1, x2, y2] = self.bbox;
         ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
     }
+
+    /// How far the text is turned, clockwise in radians, from the nearest of level and upright:
+    /// at most an eighth of a full turn either way.
+    pub fn tilt(&self) -> f64 {
+        let (x, y) = self.direction;
+        let angle = y.atan2(x);
+        angle - (angle / FRAC_PI_2).round() * FRAC_PI_2
+    }
+
+    /// The length along the text, worked out from the box round it.
+    pub fn length(&self) -> f64 {
+        let (x, y) = (self.direction.0.abs(), self.direction.1.abs());
+        let [x1, y1, x2, y2] = self.bbox;
+        let length = if x > y {
+            (x2 - x1 - self.size * y) / x
+        } else {
+            (y2 - y1 - self.size * x) / y.max(1e-6)
+        };
+        length.max(0.0)
+    }
+
+    /// Whether the text is surely turned, and with it its book. The angle of a short word is not
+    /// exact, so that has to be turned further.
+    pub fn slanted(&self) -> bool {
+        let (tilt, long) = (self.tilt().abs(), self.length() / self.size.max(1e-6));
+        let letters = self.text.chars().count();
+        tilt > STRAIGHT && letters >= 5 && long > 4.0 || tilt > 0.2 && letters >= 4 && long > 2.0
+    }
+}
+
+/// The upright box round some points.
+pub fn around(points: &[[f64; 2]]) -> Rect {
+    let least = |i: usize| points.iter().map(|p| p[i]).fold(f64::INFINITY, f64::min);
+    let most = |i: usize| {
+        points
+            .iter()
+            .map(|p| p[i])
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    [least(0), least(1), most(0), most(1)]
+}
+
+/// The corners of a box turned clockwise about its middle.
+pub fn turned([x1, y1, x2, y2]: Rect, by: f64) -> Quad {
+    let (cx, cy) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
+    let (sin, cos) = by.sin_cos();
+    [[x1, y1], [x2, y1], [x2, y2], [x1, y2]].map(|[x, y]| {
+        let (dx, dy) = (x - cx, y - cy);
+        [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos]
+    })
 }
 
 /// One physical book, as far as we can tell: a box plus the text on it.
@@ -84,7 +141,10 @@ pub struct Region {
     pub isbn: Option<String>,
     pub look: Option<Look>,
     /// Outline as four points clockwise from the top left, when more exact than the box.
-    pub corners: Option<[[f64; 2]; 4]>,
+    pub corners: Option<Quad>,
+    /// How far a diagonal book is turned, clockwise in radians; 0 for one that stands or lies
+    /// about straight.
+    pub lean: f64,
 }
 
 impl Region {
@@ -97,6 +157,7 @@ impl Region {
             isbn: None,
             look: None,
             corners: None,
+            lean: 0.0,
         }
     }
 
@@ -106,7 +167,35 @@ impl Region {
         child.ancestors.push(self.id);
         child.ancestors.extend(&self.ancestors);
         child.look = self.look.clone();
+        child.lean = self.lean;
         child
+    }
+
+    /// The box the book would have if it were turned straight about its middle. The boxes round
+    /// diagonal neighbours overlap, but these lie side by side.
+    pub fn straight(&self) -> Rect {
+        if self.lean == 0.0 {
+            return self.bbox;
+        }
+        let [x1, y1, x2, y2] = self.bbox;
+        let (cx, cy, wide, high) = if let Some([a, b, c, d]) = self.corners {
+            let side = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+            let middle = |i: usize| (a[i] + b[i] + c[i] + d[i]) / 4.0;
+            let (wide, high) = (side(a, b) + side(d, c), side(a, d) + side(b, c));
+            (middle(0), middle(1), wide / 2.0, high / 2.0)
+        } else {
+            // The box round a turned one says how large that is, except near an eighth of a turn.
+            let (w, h) = (x2 - x1, y2 - y1);
+            let (sin, cos) = (self.lean.sin().abs(), self.lean.cos());
+            let apart = cos * cos - sin * sin;
+            let (wide, high) = ((w * cos - h * sin) / apart, (h * cos - w * sin) / apart);
+            if apart < 0.2 || wide <= 0.0 || high <= 0.0 {
+                return self.bbox;
+            }
+            ((x1 + x2) / 2.0, (y1 + y2) / 2.0, wide, high)
+        };
+        let (wide, high) = (wide / 2.0, high / 2.0);
+        [cx - wide, cy - high, cx + wide, cy + high]
     }
 
     pub fn text(&self) -> String {
@@ -205,6 +294,33 @@ pub fn sum_floats(values: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tilt_is_from_the_nearest_axis() {
+        let line = |degrees: f64| Line {
+            direction: (degrees.to_radians().cos(), degrees.to_radians().sin()),
+            ..Line::from_box("TITLE", 0.0, 0.0, 50.0, 10.0)
+        };
+        for (degrees, tilt) in [(0.0, 0.0), (10.0, 10.0), (80.0, -10.0), (100.0, 10.0)] {
+            assert!((line(degrees).tilt().to_degrees() - tilt).abs() < 1e-9);
+            assert!((line(degrees + 180.0).tilt().to_degrees() - tilt).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn diagonal_book_is_turned_straight() {
+        let book = [100.0, 100.0, 140.0, 400.0];
+        for degrees in [-30.0_f64, 12.0, 45.0] {
+            let corners = turned(book, degrees.to_radians());
+            let mut region = Region::new(around(&corners), vec![]);
+            assert_eq!(region.straight(), region.bbox);
+            region.lean = degrees.to_radians();
+            let near = |got: Rect| got.iter().zip(book).all(|(a, b)| (a - b).abs() < 1e-6);
+            assert_eq!(near(region.straight()), degrees != 45.0); // the box alone can't say
+            region.corners = Some(corners);
+            assert!(near(region.straight()));
+        }
+    }
 
     #[test]
     fn numbers_come_out_as_in_python() {

@@ -26,7 +26,8 @@ pub trait CoverColours: Send + Sync {
 
 /// The picture being looked at, for a closer look at single spines.
 pub trait Scene {
-    /// Read one spine again, much enlarged.
-    fn zoom(&self, bbox: Rect) -> Vec<String>;
-    fn tint(&self, bbox: Rect) -> Option<Tint>;
+    /// Read one spine again, much enlarged. Like for `tint`, the box is as it would be if the book
+    /// were turned straight, and `lean` says how far it is turned.
+    fn zoom(&self, bbox: Rect, lean: f64) -> Vec<String>;
+    fn tint(&self, bbox: Rect, lean: f64) -> Option<Tint>;
 }

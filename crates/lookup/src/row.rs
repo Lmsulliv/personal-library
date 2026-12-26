@@ -90,18 +90,20 @@ pub fn fit(
         return;
     };
     // A spine's box may cover only its lettering; its neighbours show its full height.
-    let boxes: Vec<Rect> = row.iter().map(|&i| out[i].0.bbox).collect();
+    let boxes: Vec<Rect> = row.iter().map(|&i| out[i].0.straight()).collect();
     let (lo, hi, a, b) = axes(upright);
     let (start, end) = (
         median(boxes.iter().map(|r| r[a])),
         median(boxes.iter().map(|r| r[b])),
     );
-    let full: Vec<Rect> = boxes
+    // Each with how far it is turned.
+    let full: Vec<(Rect, f64)> = boxes
         .iter()
-        .map(|r| {
+        .zip(row)
+        .map(|(r, &i)| {
             let mut full = *r;
             (full[a], full[b]) = (start.min(r[a]), end.max(r[b]));
-            full
+            (full, out[i].0.lean)
         })
         .collect();
 
@@ -232,7 +234,7 @@ fn read_titles(
     numbers: &[i64],
     row: &[usize],
     volumes: &IndexMap<i64, Book>,
-    full: &[Rect],
+    full: &[(Rect, f64)],
     out: &[Found],
     scene: Option<&dyn Scene>,
 ) -> (Table, HashMap<(usize, usize), String>) {
@@ -262,7 +264,8 @@ fn read_titles(
     for (x, &i) in row.iter().enumerate() {
         let mut read = line_words(&out[i].0.lines);
         if let Some(scene) = scene {
-            read.extend(scene.zoom(full[x]).iter().flat_map(|t| words(t)));
+            let (bbox, lean) = full[x];
+            read.extend(scene.zoom(bbox, lean).iter().flat_map(|t| words(t)));
         }
         read.retain(|w| {
             length(w) >= 4 && is_alpha(w) && !generic.iter().any(|g| fuzz::ratio(w, g) >= 70.0)
@@ -296,7 +299,7 @@ fn compare_colours(
     library: &dyn Catalogue,
     numbers: &[i64],
     volumes: &IndexMap<i64, Book>,
-    full: &[Rect],
+    full: &[(Rect, f64)],
     scene: Option<&dyn Scene>,
 ) -> Option<Table> {
     let scene = scene?;
@@ -314,7 +317,7 @@ fn compare_colours(
     }
     let spines: Vec<Tint> = full
         .iter()
-        .map(|&bbox| scene.tint(bbox))
+        .map(|&(bbox, lean)| scene.tint(bbox, lean))
         .collect::<Option<_>>()?;
     let (spines, covers) = (relative(&spines), relative(&covers));
     let table = spines.iter().map(|p| {

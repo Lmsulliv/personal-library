@@ -1,10 +1,11 @@
 //! Short forms of the OpenCV calls used in several places.
 
 use anyhow::Result;
-use bookspotter_core::Rect;
+use bookspotter_core::{Rect, around, turned};
 use opencv::boxed_ref::BoxedRef;
 use opencv::core::{
-    AlgorithmHint, BORDER_DEFAULT, CV_32F, Mat, Point, Rect as Pixels, Size, ToInputArray, Vec3f,
+    AlgorithmHint, BORDER_DEFAULT, BORDER_REPLICATE, CV_32F, Mat, Point, Rect as Pixels, Scalar,
+    Size, ToInputArray, Vec3f,
 };
 use opencv::{imgproc, prelude::*};
 
@@ -25,6 +26,38 @@ pub fn part(image: &impl Image, [x1, y1, x2, y2]: [i64; 4]) -> Result<Option<Box
         image,
         Pixels::new(x1, y1, x2 - x1, y2 - y1),
     )?))
+}
+
+/// The pixels in a box that is turned clockwise about its middle, as if it were straight; None if
+/// nothing of it is inside the image.
+pub fn straight(image: &Mat, bbox: Rect, lean: f64) -> Result<Option<Mat>> {
+    if lean == 0.0 {
+        let part = part(image, bbox.map(|v| v as i64))?;
+        return Ok(part.map(|p| p.try_clone()).transpose()?);
+    }
+    let [x1, y1, x2, y2] = bbox;
+    let size = Size::new((x2 - x1).round() as i32, (y2 - y1).round() as i32);
+    let corners = turned(bbox, lean);
+    let [left, top, right, foot] = around(&corners);
+    let (w, h) = (f64::from(image.cols()), f64::from(image.rows()));
+    if size.width < 1 || size.height < 1 || right <= 0.0 || foot <= 0.0 || left >= w || top >= h {
+        return Ok(None);
+    }
+    let (sin, cos) = lean.sin_cos();
+    let [x, y] = corners[0];
+    // From places in the box to places in the image.
+    let place = Mat::from_slice_2d(&[[cos, -sin, x], [sin, cos, y]])?;
+    let mut out = Mat::default();
+    imgproc::warp_affine(
+        image,
+        &mut out,
+        &place,
+        size,
+        imgproc::INTER_LINEAR | imgproc::WARP_INVERSE_MAP,
+        BORDER_REPLICATE,
+        Scalar::default(),
+    )?;
+    Ok(Some(out))
 }
 
 /// The pixels in a box, or the whole image without one; None if that is empty.

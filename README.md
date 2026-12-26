@@ -77,7 +77,11 @@ camera permission for your terminal or editor.
 1. YOLOX, tuned on hand-marked shelves, finds books, and the PP-OCRv6 models read text at any angle, including upright
    letters stacked down a spine. Images, and video with `--detail`, are read with the medium models, which
    identify about a third more books but take three to four times as long; other video uses the small ones.
-2. Text is grouped into one set per book, including leaning spines.
+2. Text is grouped into one set per book.
+   In images, and with `--detail`, books that lean or stand diagonally are handled apart: for each way that
+   lettering leans (from about 5 degrees), that part of the photo is turned until it is straight, books are looked
+   for there as anywhere else, and their outlines are turned back. A straight box round a diagonal book
+   would take in its neighbours.
    In images, and with `--detail`, each spine is then read again by itself: laid level, made one size,
    and packed on sheets with the others. This adds text that was missed, and replaces a line only with a clearly
    fuller one.
@@ -88,7 +92,10 @@ camera permission for your terminal or editor.
    that fit one author or series confirm each other, and that author's other books are then
    compared with the misread spines nearby.
    With a copy of Open Library on this computer, words that were run together (`THELOSTHERO`) are
-   then taken apart, and what is still unknown is looked up again.
+   then taken apart, and what is still unknown is looked up again. Misread letters
+   (`RHYTHMOWAR / BRANDON SANDERSO`) are compared with the words of the whole catalogue, and a book counts only if
+   its title and author fit as a whole, or a long title by itself fits nearly exactly. These show
+   `some letters were misread` as the reason.
 5. Images are also read in enlarged, overlapping tiles, so a crowded shelf yields many books. Books
    are looked for at four scales (five in photos of about 3900 pixels or more), and an outline is kept only if enough of the views that could see
    that book agree on it. Outlines round several books, or part of one, are dropped. Faint finds

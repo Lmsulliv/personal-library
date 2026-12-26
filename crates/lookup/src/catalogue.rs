@@ -85,6 +85,12 @@ pub trait Catalogue: Send + Sync {
         None
     }
 
+    /// Books with at least two of these words (or the only one), or words spelled much like them, in
+    /// their title or author. Empty if the catalogue can't search that way.
+    fn misread(&self, _words: &[String]) -> Result<Vec<Value>, LookupFailed> {
+        Ok(Vec::new())
+    }
+
     fn identify(&self, region: &Region, tries: usize) -> Identified {
         if let Some(isbn) = &region.isbn
             && let Some(doc) = self
@@ -174,7 +180,10 @@ pub trait Catalogue: Send + Sync {
     }
 }
 
-fn is_author<C: Catalogue + ?Sized>(catalogue: &C, name: &str) -> Result<bool, LookupFailed> {
+pub(crate) fn is_author<C: Catalogue + ?Sized>(
+    catalogue: &C,
+    name: &str,
+) -> Result<bool, LookupFailed> {
     let sorted = |name: &str| {
         let mut words = words(name);
         words.sort();
@@ -750,6 +759,11 @@ impl Catalogue for OpenLibrary {
 
     fn split_word(&self, word: &str) -> Option<Vec<String>> {
         self.local.as_ref()?.split(word)
+    }
+
+    fn misread(&self, words: &[String]) -> Result<Vec<Value>, LookupFailed> {
+        self.local()
+            .map_or(Ok(Vec::new()), |local| local.misread(words))
     }
 
     /// Stays at none with a copy on this computer, where there is no need to save effort.

@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use crate::matching::{is_alnum, is_alpha};
-use crate::types::{Line, Rect, Region, sum_floats};
+use crate::types::{Line, Rect, Region, STRAIGHT, sum_floats};
 
 /// Least scores for a book: one kept without support, one several views found, a
 /// faint one in line with others, and one from a single look.
@@ -214,7 +214,7 @@ pub fn merge_lines(mut scored: Vec<(Line, f64)>) -> Vec<Line> {
             line.vertical() == k.vertical()
                 && same > 0.5
                 && line.size.min(k.size) > 0.5 * line.size.max(k.size)
-                && (!line.vertical() || same_spine(&line, k))
+                && (!(line.vertical() || line.tilt().abs() > STRAIGHT) || same_spine(&line, k))
                 // a few letters of a longer word, cut off by a tile's edge
                 || short && same > 0.7 && k.text.to_lowercase().contains(&lower)
         };
@@ -238,7 +238,8 @@ pub fn reread(before: Vec<(Line, f64)>, mut again: Vec<(Line, f64)>) -> Vec<Line
     for mut new in again {
         let covered = |old: &(Line, f64)| {
             shared(new.0.bbox, old.0.bbox) > 0.5
-                && (!(new.0.vertical() && old.0.vertical()) || same_spine(&new.0, &old.0))
+                && (!(new.0.vertical() && old.0.vertical() || new.0.tilt().abs() > STRAIGHT)
+                    || same_spine(&new.0, &old.0))
         };
         let (old, rest): (Vec<_>, Vec<_>) = kept.iter().cloned().partition(covered);
         if old.is_empty() {
@@ -359,7 +360,7 @@ fn lettered(b: Rect, lines: &[Line]) -> bool {
 
 /// Whether a spine stands beside one of the others on the same shelf, or lies
 /// above or below one in the same pile: close by, similar in length, ends level.
-fn in_line(b: Rect, mut others: impl Iterator<Item = Rect>) -> bool {
+pub fn in_line(b: Rect, mut others: impl Iterator<Item = Rect>) -> bool {
     let (w, h) = (b[2] - b[0], b[3] - b[1]);
     let (thick, length) = (w.min(h), w.max(h));
     if length < 1.5 * thick {
@@ -579,7 +580,7 @@ pub fn group_lines(lines: Vec<Line>, boxes: Vec<Rect>) -> Vec<Region> {
             })
             .collect();
         hits.iter().for_each(|&i| used[i] = true);
-        let leaning = line.vertical() && line.direction.0.abs() > 0.08;
+        let leaning = line.vertical() && line.slanted();
         let smallest = hits
             .into_iter()
             .min_by(|&i, &j| order(area(boxes[i]), area(boxes[j])));

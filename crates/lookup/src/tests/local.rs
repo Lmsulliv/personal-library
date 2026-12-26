@@ -261,6 +261,32 @@ fn books_are_found_though_spaces_were_missed() {
 }
 
 #[test]
+fn books_are_found_though_letters_were_misread() {
+    let (_folder, local) = library();
+    let web = FakeWeb::new(|_| (500, json!({})));
+    let library = OpenLibrary::new(None, "", None)
+        .over(web.clone(), Arc::new(FakeClock::default()))
+        .with_local(Some(local));
+    let library: Arc<dyn Catalogue> = Arc::new(library);
+    let look = |texts: &[&str]| {
+        let lines = texts.iter().enumerate();
+        let lines = lines.map(|(i, t)| line(t, 0.0, 40.0 * i as f64, 300.0, 30.0));
+        let found = vec![(region(lines.collect()), None)];
+        let looked = SecondLook::new(library.clone(), false, None, None).look(&found, true, None);
+        looked.unwrap().swap_remove(0).1
+    };
+    let book = look(&["TBE MORK OF ATHCNA", "RICK RIORDNN"]).unwrap();
+    assert_eq!(book.title, "The Mark of Athena");
+    assert!(!book.is_guess() && book.confidence < 0.8, "{book:?}");
+    assert!(book.basis.contains("misread"), "{book:?}");
+    // The title by itself may be another book's.
+    assert!(look(&["TBE MORK OF ATHCNA"]).is_none_or(|b| b.is_guess()));
+    assert!(look(&["RICK RIORDNN"]).is_none());
+    assert!(look(&["THE MARSH OF ATHOL", "RICHARD RIDLEY"]).is_none());
+    assert!(web.sent().is_empty());
+}
+
+#[test]
 fn a_new_index_replaces_the_old_only_when_complete() {
     let (folder, first) = library();
     drop(first);

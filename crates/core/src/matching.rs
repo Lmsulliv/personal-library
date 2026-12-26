@@ -277,6 +277,133 @@ pub fn score_match(title: &str, authors: &[String], lines: &[Line]) -> f64 {
     0.5 * title_cov + if author_hit { 0.3 } else { 0.0 } + 0.2 * explained
 }
 
+/// How well a book fits text with misread letters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Resemblance {
+    /// Similarity of the title, and the author if that is on the book, 0..100.
+    pub alike: f64,
+    /// Whether that is too much for chance.
+    pub sure: bool,
+    /// Whether it is enough for a guess.
+    pub likely: bool,
+    /// Whether the author is on the book.
+    pub author: bool,
+}
+
+/// Compare a title and its authors with text in which letters were misread, as a whole: single
+/// words can be far off, but a title and an author that both nearly fit are no coincidence. The
+/// fewer letters there are, the better they have to fit. None if they don't resemble the text.
+pub fn resemblance(title: &str, authors: &[String], lines: &[Line]) -> Option<Resemblance> {
+    const LEAST: f64 = 72.0;
+    const NAME: f64 = 64.0; // for a long one: two unrelated names seldom reach 55
+    let seen = line_words(lines);
+    let mut title_words = words(title);
+    if title_words.len() > 1 && is_stopword(&title_words[0]) {
+        title_words.remove(0); // often in small letters, or left out
+    }
+    let wanted = title_words.concat();
+    // Like `partial_ratio`, but all of the title has to be there.
+    let within = |wanted: &str, seen: &str| {
+        if wanted.chars().count() <= seen.chars().count() {
+            fuzz::partial_ratio(wanted, seen)
+        } else {
+            fuzz::ratio(wanted, seen)
+        }
+    };
+    let title_fit = within(&wanted, &seen.concat());
+    let count = |text: &str| text.chars().count() as f64;
+    if title_fit < LEAST || count(&wanted) < 3.0 {
+        return None;
+    }
+    // A short title has to be a word of its own: "Dune" isn't "DUNEOFTHE".
+    if count(&wanted) < 6.0 && !seen.iter().any(|w| fuzz::ratio(w, &wanted) >= 75.0) {
+        return None;
+    }
+    let near = |w: &String, others: &[String]| others.iter().any(|o| fuzz::ratio(w, o) >= 60.0);
+    // The title is no sign of the author, as in "Frank Herbert's Dune".
+    let rest: Vec<String> = seen
+        .iter()
+        .filter(|w| !near(w, &title_words))
+        .cloned()
+        .collect();
+    let joined = rest.concat();
+    let mut author: Option<(f64, f64, bool)> = None; // how well it fits, its letters, if in full
+    for name in authors.iter().take(4) {
+        // Also as "Somerville, William".
+        let (surname, first) = name.split_once(',').unwrap_or((name, ""));
+        let surname = words(surname);
+        let name = [words(first), surname.clone()].concat();
+        let Some(surname) = surname.last() else {
+            continue;
+        };
+        // "Brandon Sanderson Sampler" is more than the name of who wrote it.
+        if name.len() > 1 && name.iter().all(|n| title_words.contains(n)) {
+            let own = |w: &&String| !name.contains(w) && !is_stopword(w);
+            if !title_words.iter().filter(own).all(|w| near(w, &seen)) {
+                return None;
+            }
+        }
+        let nobody = ["none", "unknown", "anonymous", "various"].contains(&surname.as_str());
+        if count(surname) < 4.0 || nobody || PUBLISHERS.contains(&surname.as_str()) {
+            continue;
+        }
+        // A surname by itself has to be a word: "west" is on "westem", but isn't what that says.
+        let whole = rest.iter().map(|w| fuzz::ratio(w, surname));
+        let whole = whole.fold(0.0, f64::max);
+        let least = if count(surname) <= 5.0 { 85.0 } else { 75.0 };
+        let whole = if whole >= least { whole } else { 0.0 };
+        let full = name.concat();
+        for (fit, name, in_full) in [
+            (within(&full, &joined), &full, true),
+            (whole, surname, false),
+        ] {
+            let letters = count(name);
+            if fit >= if letters < 10.0 { LEAST } else { NAME }
+                && author.is_none_or(|(f, n, _)| fit * letters > f * n)
+            {
+                author = Some((fit, letters, in_full && name != surname));
+            }
+        }
+    }
+    // How much of the lettering that is, the large counting for more.
+    let names = authors.iter().map(|a| words(a));
+    let names: Vec<String> = names
+        .flat_map(|n| [n.concat()].into_iter().chain(n))
+        .collect();
+    let known = [&title_words[..], &names, std::slice::from_ref(&wanted)].concat();
+    let (mut weight, mut explained) = (0.0, 0.0);
+    for line in lines {
+        for word in words(&line.text)
+            .iter()
+            .filter(|w| count(w) > 2.0 && !is_stopword(w))
+        {
+            weight += count(word) * line.size;
+            explained += if near(word, &known) {
+                count(word) * line.size
+            } else {
+                0.0
+            };
+        }
+    }
+    let explained = explained / f64::max(weight, 1e-6);
+    let (fit, letters, in_full) = author.unwrap_or_default();
+    let all = count(&wanted) + letters;
+    let alike = (title_fit * count(&wanted) + fit * letters) / all;
+    let telling = title_words.iter().filter(|w| !is_stopword(w)).count();
+    let sure = if author.is_some() {
+        alike >= (102.0 - all).clamp(77.0, 92.0) && explained >= if in_full { 0.5 } else { 0.75 }
+    } else {
+        alike >= (102.0 - all).clamp(82.0, 90.0) && all >= 14.0 && telling >= 2 && explained >= 0.85
+    };
+    let likely = sure || title_fit >= 88.0 && count(&wanted) >= 8.0 && explained >= 0.6;
+    Some(Resemblance {
+        alike,
+        sure,
+        likely,
+        author: author.is_some(),
+    })
+}
+
 /// How alike two words are, 0..100, for `likeness`.
 fn close(need: &str, have: &str) -> f64 {
     // A cut-off or run-together word: "pathfi", "goldenkamuy". The reverse,
@@ -363,6 +490,38 @@ mod tests {
             line("J.R.R. TOLKEIN", 0.0, 100.0, 300.0, 30.0),
         ];
         assert!(score_match("The Hobbit", &by("J.R.R. Tolkien"), &lines) > 0.8);
+    }
+
+    #[test]
+    fn misread_letters_need_title_and_author_to_fit() {
+        let fit = |title: &str, author: &str, texts: &[&str]| {
+            let lines = texts.iter().enumerate();
+            let lines = lines.map(|(i, t)| line(t, 0.0, 50.0 * i as f64, 400.0, 30.0));
+            resemblance(title, &by(author), &lines.collect::<Vec<_>>())
+        };
+        let sure = |title: &str, author: &str, texts: &[&str]| {
+            fit(title, author, texts).is_some_and(|r| r.sure)
+        };
+        let spine = ["RHYTHMOWAR", "BRANDON SANDERSO"];
+        assert!(sure("Rhythm of War", "Brandon Sanderson", &spine));
+        assert!(sure("Rhythm of War", "Sanderson, Brandon", &spine));
+        assert!(!sure("Rhythm of War", "Jane Austen", &spine));
+        assert_eq!(fit("Pride and Prejudice", "Jane Austen", &spine), None);
+        // A name on a book is not a book about them, and one word more is not that word less.
+        let name = ["BRANDON SANDERSON"];
+        assert_eq!(
+            fit("Brandon Sanderson Sampler", "Brandon Sanderson", &name),
+            None
+        );
+        let murder = ["WEEGEE MURDER IS MY BUSINESS"];
+        assert!(!sure("E-Business", "Klaus Weege", &murder));
+        // Without an author only a long title is enough.
+        assert!(sure(
+            "City Farmhouse Style",
+            "Kim Leggett",
+            &["CITY FARMHOUSE STYLF"]
+        ));
+        assert!(!sure("Farmhouse", "Kim Leggett", &["FARMHOUSF"]));
     }
 
     #[test]

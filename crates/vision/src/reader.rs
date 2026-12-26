@@ -8,7 +8,7 @@ use bookspotter_core::grouping::{
     Find, combine_boxes, group_lines, join_letters, merge_lines, part_lines, reread, tiles, whole,
 };
 use bookspotter_core::matching::{is_alnum, is_space, valid_isbn};
-use bookspotter_core::{Line, Rect, Region};
+use bookspotter_core::{Line, Rect, Region, STRAIGHT};
 use bookspotter_ocr::{Networks, Ocr, Reading};
 use opencv::core::{
     BORDER_REPLICATE, Mat, NORM_MINMAX, Point2f, Scalar, Vector, copy_make_border, no_array,
@@ -17,11 +17,12 @@ use opencv::core::{
 use opencv::objdetect::BarcodeDetector;
 use opencv::{imgproc, prelude::*};
 
-use crate::colour::colours;
+use crate::colour::of_book;
 use crate::detector::BookDetector;
 use crate::files::ocr_models;
 use crate::outlines::{fit_outlines, split_sets};
-use crate::pixels::{blur, part, scale};
+use crate::pixels::{blur, part, scale, straight};
+use crate::slant::{View, best_views, distinct, in_place, leans};
 use crate::spines;
 
 /// Reads text with the medium networks where detail is wanted, else with the small ones, which
@@ -103,8 +104,7 @@ impl Reader {
         let lines = merge_lines(lines);
         let boxes = self.boxes(image, detail, &lines)?;
         let (lines, boxes) = split_sets(image, part_lines(lines, &boxes), boxes)?;
-        let mut regions = group_lines(lines, boxes);
-        fit_outlines(image, &mut regions)?;
+        let mut regions = self.books(image, careful, lines, boxes)?;
         if detail {
             self.read_spines(image, &mut regions, &scored)?;
         }
@@ -123,9 +123,70 @@ impl Reader {
             }
         }
         for region in &mut regions {
-            region.look = colours(image, Some(region.bbox))?;
+            region.look = of_book(image, region)?;
         }
         Ok(regions)
+    }
+
+    /// Put lines and boxes together to books. `careful` also straightens what leans.
+    fn books(
+        &mut self,
+        image: &Mat,
+        careful: bool,
+        lines: Vec<Line>,
+        boxes: Vec<Rect>,
+    ) -> Result<Vec<Region>> {
+        let leans = if careful { leans(&lines) } else { vec![] };
+        if leans.is_empty() {
+            let mut regions = group_lines(lines, boxes);
+            fit_outlines(image, &mut regions)?;
+            return Ok(regions);
+        }
+        let mut views = vec![View::plain(image.clone(), boxes)];
+        for lean in leans {
+            if let Some(mut view) = View::straighten(image, &lines, lean)? {
+                view.boxes = self.leaning_boxes(image, &view, &lines)?;
+                views.push(view);
+            }
+        }
+        let best = best_views(&lines, &views);
+        let mut found = Vec::new();
+        for (v, view) in views.iter_mut().enumerate() {
+            let own = lines.iter().zip(&best).filter(|(_, best)| **best == v);
+            let own: Vec<(Line, Line)> = own.map(|(l, _)| (l.clone(), view.enter(l))).collect();
+            let here = own.iter().map(|(_, here)| here.clone()).collect();
+            let mut regions = group_lines(here, std::mem::take(&mut view.boxes));
+            in_place(view, &mut regions);
+            fit_outlines(&view.image, &mut regions)?;
+            regions.iter_mut().for_each(|r| view.leave(r, &own, image));
+            found.push(regions);
+        }
+        distinct(found)
+    }
+
+    /// Boxes round books on a straightened picture. Only parts with lettering that leans that way
+    /// are looked at, at the same scales as the photo.
+    fn leaning_boxes(&mut self, photo: &Mat, view: &View, lines: &[Line]) -> Result<Vec<Rect>> {
+        let (h, w) = (view.image.rows() as usize, view.image.cols() as usize);
+        let own: Vec<Line> = lines
+            .iter()
+            .map(|l| view.enter(l))
+            .filter(|l| l.tilt().abs() < STRAIGHT)
+            .collect();
+        let mut parts = vec![[0, 0, w, h]];
+        for size in sizes(photo.rows() as usize, photo.cols() as usize, true) {
+            if size < w.max(h) {
+                parts.extend(tiles(h, w, size));
+            }
+        }
+        parts.retain(|tile| {
+            let [x1, y1, x2, y2] = tile.map(|v| v as f64);
+            own.iter().any(|l| {
+                let (x, y) = l.centre();
+                x1 < x && x < x2 && y1 < y && y < y2
+            })
+        });
+        self.look(&view.image, &parts, &own)
     }
 
     /// Lines with their OCR scores, in full-image coordinates.
@@ -193,8 +254,14 @@ impl Reader {
     /// lost in the whole photo can be plain in a tile, and a cover the reverse.
     fn boxes(&mut self, image: &Mat, detail: bool, lines: &[Line]) -> Result<Vec<Rect>> {
         let (h, w) = (image.rows() as usize, image.cols() as usize);
+        self.look(image, &looks(h, w, detail), lines)
+    }
+
+    /// Boxes round the books in some parts of an image.
+    fn look(&mut self, image: &Mat, tiles: &[[usize; 4]], lines: &[Line]) -> Result<Vec<Rect>> {
+        let (h, w) = (image.rows() as usize, image.cols() as usize);
         let mut views = Vec::new();
-        for tile in looks(h, w, detail) {
+        for &tile in tiles {
             let Some(view) = part(image, tile.map(|v| v as i64))? else {
                 continue;
             };
@@ -212,12 +279,19 @@ impl Reader {
         Ok(combine_boxes(&views, lines, self.detector.cuts))
     }
 
-    /// Read one spine again, much enlarged, in slices that overlap. `detail` is as for `read`.
-    pub fn zoom(&mut self, image: &Mat, bbox: Rect, detail: bool) -> Result<Vec<String>> {
+    /// Read one spine again, much enlarged, in slices that overlap. The box is as it would be if
+    /// the book were turned straight, by `lean`. `detail` is as for `read`.
+    pub fn zoom(
+        &mut self,
+        image: &Mat,
+        bbox: Rect,
+        lean: f64,
+        detail: bool,
+    ) -> Result<Vec<String>> {
         let [x1, y1, x2, y2] = bbox;
         let slack = 0.06 * (x2 - x1).min(y2 - y1); // outlines are tight; don't clip letters
-        let grown = [x1 - slack, y1 - slack, x2 + slack, y2 + slack].map(|v| v as i64);
-        let Some(spine) = part(image, grown)? else {
+        let grown = [x1 - slack, y1 - slack, x2 + slack, y2 + slack];
+        let Some(spine) = straight(image, grown, lean)? else {
             return Ok(Vec::new());
         };
         let (h, w) = (spine.rows(), spine.cols());
@@ -324,6 +398,12 @@ fn isbns(decoder: &BarcodeDetector, image: &Mat) -> Result<Vec<(String, Rect)>> 
 
 /// The parts of an image to look for books in.
 fn looks(height: usize, width: usize, detail: bool) -> Vec<[usize; 4]> {
+    let parts = sizes(height, width, detail).into_iter();
+    parts.flat_map(|size| tiles(height, width, size)).collect()
+}
+
+/// How large the parts of an image are in which to look for books.
+fn sizes(height: usize, width: usize, detail: bool) -> Vec<usize> {
     let longest = width.max(height);
     let parts: &[usize] = match detail {
         false => &[1],
@@ -331,10 +411,7 @@ fn looks(height: usize, width: usize, detail: bool) -> Vec<[usize; 4]> {
         true if longest >= 6 * BookDetector::SIZE => &[1, 2, 3, 4, 6],
         true => &[1, 2, 3, 4],
     };
-    parts
-        .iter()
-        .flat_map(|&n| tiles(height, width, longest.div_ceil(n)))
-        .collect()
+    parts.iter().map(|&n| longest.div_ceil(n)).collect()
 }
 
 #[cfg(test)]
@@ -347,7 +424,7 @@ mod tests {
 
     use super::*;
 
-    fn sizes(height: usize, width: usize, detail: bool) -> Vec<usize> {
+    fn seen_sizes(height: usize, width: usize, detail: bool) -> Vec<usize> {
         let longest = |[x1, y1, x2, y2]: [usize; 4]| (x2 - x1).max(y2 - y1);
         looks(height, width, detail)
             .into_iter()
@@ -459,14 +536,14 @@ mod tests {
             "MIDDLEMARCH/GEORGEELIOT"
         );
         assert!(regions[0].look.is_some());
-        let larger = reader.zoom(&image, regions[0].bbox, true).unwrap();
+        let larger = reader.zoom(&image, regions[0].bbox, 0.0, true).unwrap();
         assert!(larger.iter().any(|t| t.contains("ELIOT")), "{larger:?}");
         // Video without detail never needs the slower networks, nor a photo the quick ones.
         assert!(reader.text.medium.is_some() && reader.text.small.is_none());
         let mut reader =
             Reader::with(BookDetector::new(&trained).unwrap(), reader.text.models).unwrap();
         assert!(!reader.read(&image, false).unwrap().is_empty());
-        reader.zoom(&image, regions[0].bbox, false).unwrap();
+        reader.zoom(&image, regions[0].bbox, 0.0, false).unwrap();
         assert!(reader.text.medium.is_none() && reader.text.small.is_some());
     }
 
@@ -546,10 +623,71 @@ mod tests {
         assert_eq!(regions[1].lines, [other]);
     }
 
+    /// A drawn row of spines, with the real models if they are here.
+    #[test]
+    fn leaning_books_are_read_one_by_one() {
+        let Some((trained, models)) = models() else {
+            return;
+        };
+        const TITLES: [&str; 5] = [
+            "MIDDLEMARCH",
+            "PERSUASION",
+            "KIDNAPPED",
+            "GERMINAL",
+            "ULYSSES",
+        ];
+        let mut level =
+            Mat::new_rows_cols_with_default(1000, 1000, CV_8UC3, Scalar::all(60.0)).unwrap();
+        for (i, title) in TITLES.iter().enumerate() {
+            let y = 350 + 60 * i as i32;
+            let shade = 40.0 * i as f64;
+            let colour = Scalar::new(150.0 - 0.6 * shade, 60.0, 30.0 + 0.8 * shade, 0.0);
+            let spine = opencv::core::Rect::new(250, y, 500, 56);
+            imgproc::rectangle(
+                &mut level,
+                spine,
+                colour,
+                imgproc::FILLED,
+                imgproc::LINE_8,
+                0,
+            )
+            .unwrap();
+            let at = opencv::core::Point::new(330, y + 40);
+            let (font, white) = (imgproc::FONT_HERSHEY_DUPLEX, Scalar::all(255.0));
+            let smooth = imgproc::LINE_AA;
+            imgproc::put_text(&mut level, title, at, font, 1.2, white, 2, smooth, false).unwrap();
+        }
+        // Upright, but for 17 degrees.
+        let centre = opencv::core::Point2f::new(500.0, 500.0);
+        let turn = imgproc::get_rotation_matrix_2d(centre, -73.0, 1.0).unwrap();
+        let mut image = Mat::default();
+        imgproc::warp_affine(
+            &level,
+            &mut image,
+            &turn,
+            level.size().unwrap(),
+            imgproc::INTER_CUBIC,
+            opencv::core::BORDER_CONSTANT,
+            Scalar::all(60.0),
+        )
+        .unwrap();
+        let mut reader = Reader::with(BookDetector::new(&trained).unwrap(), Some(models)).unwrap();
+        let regions = reader.read(&image, true).unwrap();
+        let read: Vec<&Region> = regions.iter().filter(|r| !r.lines.is_empty()).collect();
+        for title in TITLES {
+            let own: Vec<_> = read.iter().filter(|r| r.text().contains(title)).collect();
+            assert_eq!(own.len(), 1, "{title}: {regions:#?}");
+            assert_eq!(own[0].text(), title);
+            assert!((own[0].lean.abs() - 0.297).abs() < 0.05, "{:?}", own[0]);
+            let [x1, _, x2, _] = own[0].straight();
+            assert!((40.0..80.0).contains(&(x2 - x1)), "{:?}", own[0]);
+        }
+    }
+
     #[test]
     fn finest_tiles_are_only_for_photos_with_the_detail() {
-        assert_eq!(sizes(4032, 3024, true), [672, 1008, 1344, 2016, 4032]);
-        assert_eq!(sizes(1200, 900, true), [300, 400, 600, 1200]);
-        assert_eq!(sizes(4032, 3024, false), [4032]);
+        assert_eq!(seen_sizes(4032, 3024, true), [672, 1008, 1344, 2016, 4032]);
+        assert_eq!(seen_sizes(1200, 900, true), [300, 400, 600, 1200]);
+        assert_eq!(seen_sizes(4032, 3024, false), [4032]);
     }
 }

@@ -1,11 +1,11 @@
 //! The colours of a book, for telling lookalikes and strangers apart.
 
 use anyhow::Result;
-use bookspotter_core::{Look, Rect, Tint};
+use bookspotter_core::{Look, Rect, Region, Tint};
 use opencv::core::{Mat, Size, Vec3b};
 use opencv::{imgproc, prelude::*};
 
-use crate::pixels::{blur, inside, lab, resize};
+use crate::pixels::{blur, inside, lab, resize, straight};
 
 const SHADES: usize = 5;
 const HUES: usize = 18; // of each of the two kinds
@@ -41,6 +41,24 @@ pub fn colours(image: &Mat, bbox: Option<Rect>) -> Result<Option<Look>> {
     let total = look.iter().sum::<f32>().max(1e-6);
     look.iter_mut().for_each(|v| *v /= total);
     Ok(Some(look.into()))
+}
+
+/// The colours of a book, without its neighbours' if it leans.
+pub fn of_book(image: &Mat, region: &Region) -> Result<Option<Look>> {
+    if region.lean == 0.0 {
+        return colours(image, Some(region.bbox));
+    }
+    let book = straight(image, region.straight(), region.lean)?;
+    book.map_or(Ok(None), |book| colours(&book, None))
+}
+
+/// `tint` of a box that is turned clockwise about its middle.
+pub fn tint_of(image: &Mat, bbox: Rect, lean: f64) -> Result<Option<Tint>> {
+    if lean == 0.0 {
+        return tint(image, Some(bbox));
+    }
+    let book = straight(image, bbox, lean)?;
+    book.map_or(Ok(None), |book| tint(&book, None))
 }
 
 /// Typical lightness and hue, for ranking books against each other: the medians of the

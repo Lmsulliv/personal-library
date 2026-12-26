@@ -3,8 +3,9 @@
 //! `dump` makes it from Open Library's monthly files. It understands the searches this program
 //! makes, not all that openlibrary.org does, and answers in the same form.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use bookspotter_core::log;
@@ -12,7 +13,9 @@ use bookspotter_core::matching::{is_alpha, is_stopword, valid_isbn, words};
 use regex::Regex;
 use serde_json::{Value, json};
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, Occur, PhraseQuery, Query, RegexQuery, TermQuery};
+use tantivy::query::{
+    BooleanQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query, RegexQuery, TermQuery,
+};
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions,
 };
@@ -37,6 +40,14 @@ const COMMON: u64 = 200_000;
 const RUN: usize = 6;
 /// The most letters in one of those words.
 const LONGEST: usize = 16;
+/// Words are left out of the vocabulary if fewer books than this have them, in each part of the
+/// index, or if they have fewer letters than this.
+const RARE_IN_PART: u32 = 3;
+/// A part of the index with fewer books than this has few words, so all of them are used.
+const SMALL_PART: u32 = 10_000;
+const SHORTEST: usize = 4;
+/// The most real words to try for a misread one.
+const SPELLINGS: usize = 12;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Fields {
@@ -171,6 +182,46 @@ pub struct LocalLibrary {
     reader: IndexReader,
     fields: Fields,
     date: String,
+    /// Words in titles and authors that aren't rare, and how many books have them. Listed when
+    /// first needed.
+    vocabulary: OnceLock<Vec<(String, u64)>>,
+    /// What `respelled` found before.
+    spellings: Mutex<HashMap<String, Vec<String>>>,
+}
+
+/// A word as it was read, for comparing many others with it.
+struct Spelling {
+    places: HashMap<char, u64>,
+    length: usize,
+}
+
+impl Spelling {
+    /// None for a word that is longer than any real one.
+    fn new(word: &str) -> Option<Spelling> {
+        let mut places = HashMap::new();
+        let length = word.chars().count();
+        for (i, c) in word.chars().enumerate().take(64) {
+            *places.entry(c).or_default() |= 1 << i;
+        }
+        (length < 64).then_some(Spelling { places, length })
+    }
+
+    /// The same as `fuzz::ratio`, or 0 if that is less than `least`.
+    fn ratio(&self, other: &str, least: f64) -> f64 {
+        let length = other.chars().count();
+        let total = (self.length + length) as f64;
+        if 200.0 * self.length.min(length) as f64 / total < least {
+            return 0.0;
+        }
+        let mut row = !0_u64;
+        for c in other.chars() {
+            let used = row & self.places.get(&c).copied().unwrap_or(0);
+            row = row.wrapping_add(used) | (row - used);
+        }
+        let common = (!row & ((1 << self.length) - 1)).count_ones();
+        let ratio = 200.0 * f64::from(common) / total;
+        if ratio < least { 0.0 } else { ratio }
+    }
 }
 
 impl LocalLibrary {
@@ -208,6 +259,8 @@ impl LocalLibrary {
             reader,
             fields,
             date: note["dump"].as_str().unwrap_or_default().into(),
+            vocabulary: OnceLock::new(),
+            spellings: Mutex::default(),
         })
     }
 
@@ -283,6 +336,98 @@ impl LocalLibrary {
         Some(parts)
     }
 
+    fn vocabulary(&self) -> Result<&[(String, u64)]> {
+        if let Some(words) = self.vocabulary.get() {
+            return Ok(words);
+        }
+        let mut uses: HashMap<String, u64> = HashMap::new();
+        for segment in self.reader.searcher().segment_readers() {
+            let least = if segment.max_doc() < SMALL_PART {
+                1
+            } else {
+                RARE_IN_PART
+            };
+            for field in [self.fields.title, self.fields.author] {
+                let index = segment.inverted_index(field)?;
+                let mut words = index.terms().stream()?;
+                while let Some((word, info)) = words.next() {
+                    // Most are in a book or two, and those would fill the memory.
+                    if info.doc_freq >= least
+                        && let Ok(word) = std::str::from_utf8(word)
+                        && word.chars().count() >= SHORTEST
+                        && is_alpha(word)
+                    {
+                        match uses.get_mut(word) {
+                            Some(count) => *count += u64::from(info.doc_freq),
+                            None => {
+                                uses.insert(word.into(), info.doc_freq.into());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut words: Vec<(String, u64)> = uses.into_iter().collect();
+        words.sort();
+        Ok(self.vocabulary.get_or_init(|| words))
+    }
+
+    /// Real words that a word may be a misreading of, itself included, the likeliest first.
+    fn respelled(&self, word: &str) -> Result<Vec<String>> {
+        let [word] = &folded(word)[..] else {
+            return Ok(Vec::new());
+        };
+        let known = || self.spellings.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(near) = known().get(word) {
+            return Ok(near.clone());
+        }
+        let Some(spelling) = Spelling::new(word) else {
+            return Ok(Vec::new());
+        };
+        // One letter of four, two of six, three of eleven.
+        let least = if spelling.length <= 5 { 74.0 } else { 66.0 };
+        let mut near: Vec<(f64, &String)> = Vec::new();
+        for (other, uses) in self.vocabulary()? {
+            let ratio = spelling.ratio(other, least);
+            if ratio > 0.0 {
+                near.push((ratio + 1.5 * (*uses as f64).ln(), other));
+            }
+        }
+        near.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let near = near.into_iter().take(SPELLINGS);
+        let near: Vec<String> = near.map(|(_, w)| w.clone()).collect();
+        known().insert(word.clone(), near.clone());
+        Ok(near)
+    }
+
+    /// See `Catalogue::misread`.
+    pub(crate) fn misread(&self, words: &[String]) -> Result<Vec<Value>, LookupFailed> {
+        let search = || -> Result<Vec<Value>> {
+            let mut wanted: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+            for word in words {
+                let fields = [self.fields.title, self.fields.author];
+                let spellings = self.respelled(word)?;
+                let terms = spellings
+                    .iter()
+                    .flat_map(|w| fields.map(|f| scored(Term::from_field_text(f, w))));
+                let terms: Vec<Box<dyn Query>> = terms.collect();
+                if !terms.is_empty() {
+                    let any = DisjunctionMaxQuery::new(terms);
+                    wanted.push((Occur::Should, Box::new(any)));
+                }
+            }
+            if wanted.is_empty() {
+                return Ok(Vec::new());
+            }
+            let least = words.len().min(2);
+            self.best(
+                &BooleanQuery::with_minimum_required_clauses(wanted, least),
+                200,
+            )
+        };
+        search().map_err(|e| LookupFailed(format!("local copy of Open Library: {e:#}")))
+    }
+
     fn find(&self, params: Params) -> Result<Vec<Value>> {
         let mut limit = USUAL;
         let mut wanted: Vec<Box<dyn Query>> = Vec::new();
@@ -303,7 +448,11 @@ impl LocalLibrary {
         if wanted.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let query = BooleanQuery::intersection(wanted);
+        self.best(&BooleanQuery::intersection(wanted), limit)
+    }
+
+    /// The answers that fit a query best, with books that have many editions first among equals.
+    fn best(&self, query: &dyn Query, limit: usize) -> Result<Vec<Value>> {
         let best = TopDocs::with_limit(limit).tweak_score(|segment: &SegmentReader| {
             let editions = segment.fast_fields().u64("editions");
             let editions = editions.map(|column| column.first_or_default_col(0)).ok();
@@ -314,7 +463,7 @@ impl LocalLibrary {
         });
         let searcher = self.reader.searcher();
         let mut answers = Vec::new();
-        for (_, place) in searcher.search(&query, &best)? {
+        for (_, place) in searcher.search(query, &best)? {
             let doc: TantivyDocument = searcher.doc(place)?;
             let answer = doc.get_first(self.fields.answer);
             let answer = answer.and_then(|v| tantivy::schema::Value::as_bytes(&v));

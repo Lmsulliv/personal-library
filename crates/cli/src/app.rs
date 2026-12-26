@@ -90,17 +90,17 @@ struct Picture<'a> {
 }
 
 impl Scene for Picture<'_> {
-    fn zoom(&self, bbox: Rect) -> Vec<String> {
+    fn zoom(&self, bbox: Rect, lean: f64) -> Vec<String> {
         lock(self.reader)
-            .zoom(self.image, bbox, self.detail)
+            .zoom(self.image, bbox, lean, self.detail)
             .unwrap_or_else(|e| {
                 log(format!("  could not reread a spine: {e:#}"));
                 Vec::new()
             })
     }
 
-    fn tint(&self, bbox: Rect) -> Option<Tint> {
-        colour::tint(self.image, Some(bbox)).ok().flatten()
+    fn tint(&self, bbox: Rect, lean: f64) -> Option<Tint> {
+        colour::tint_of(self.image, bbox, lean).ok().flatten()
     }
 }
 
