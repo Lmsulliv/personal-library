@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
+use std::thread;
 
 use anyhow::{Context, Result, bail, ensure};
 use bookspotter_core::{Book, Found, Look, Rect, Region, Tint, log};
@@ -51,6 +52,21 @@ pub struct App {
 /// A thread that failed has said so already; what it held is still sound.
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Make things one after another, while the one before is used on another thread. They are used in
+/// the order they are made, and at most one waits, as photos take a lot of memory.
+fn overlapping<T: Send>(making: impl Iterator<Item = T>, using: impl FnMut(T) + Send) {
+    let (sender, made) = mpsc::sync_channel(0);
+    thread::scope(|scope| {
+        scope.spawn(|| made.into_iter().for_each(using));
+        for thing in making {
+            if sender.send(thing).is_err() {
+                break; // the other thread panicked, which the scope passes on
+            }
+        }
+        drop(sender);
+    });
 }
 
 struct Covers;
@@ -156,8 +172,15 @@ impl App {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn process(&self, image: &Mat, source: &str, detail: bool, still: bool) -> Result<Vec<Found>> {
-        let regions = lock(&self.reader).read(image, detail)?;
+    /// Find out which books the regions read in an image are.
+    fn look_up(
+        &self,
+        image: &Mat,
+        regions: Vec<Region>,
+        source: &str,
+        detail: bool,
+        still: bool,
+    ) -> Result<Vec<Found>> {
         let count = regions
             .iter()
             .filter(|r| !r.lines.is_empty() || r.isbn.is_some())
@@ -223,8 +246,29 @@ impl App {
         Ok(found)
     }
 
-    fn image(&self, image: &Mat, name: &str) -> Result<()> {
-        let found = self.process(image, name, true, true)?;
+    /// Lookups mostly wait for websites, so each photo's are made while the next photo is read.
+    fn photos(&self, photos: &[Photo]) {
+        let failed = |e: anyhow::Error| {
+            self.count_error();
+            log(format!("error: {e:#}"));
+        };
+        let read = photos.iter().filter_map(|photo| {
+            let read = || {
+                let image = images::load_image(&photo.place)?;
+                let regions = lock(&self.reader).read(&image, true)?;
+                Ok((photo, image, regions))
+            };
+            read().map_err(failed).ok()
+        });
+        overlapping(read, |(photo, image, regions)| {
+            if let Err(e) = self.photo(&image, regions, &photo.name) {
+                failed(e);
+            }
+        });
+    }
+
+    fn photo(&self, image: &Mat, regions: Vec<Region>, name: &str) -> Result<()> {
+        let found = self.look_up(image, regions, name, true, true)?;
         if found.iter().all(|(_, b)| b.is_none()) {
             log(format!(
                 "{name}: no books identified ({} candidate(s), use -v for the text read)",
@@ -268,12 +312,10 @@ impl App {
                 let mut frame = Mat::default();
                 if video.retrieve(&mut frame, 0)? {
                     let t = (n as f64 / fps) as u64;
-                    self.process(
-                        &frame,
-                        &format!("{name}@{}:{:02}", t / 60, t % 60),
-                        self.options.detail,
-                        false,
-                    )?;
+                    let detail = self.options.detail;
+                    let regions = lock(&self.reader).read(&frame, detail)?;
+                    let place = format!("{name}@{}:{:02}", t / 60, t % 60);
+                    self.look_up(&frame, regions, &place, detail, false)?;
                 }
             }
             n += 1;
@@ -299,21 +341,49 @@ pub enum Source {
     Stream(String),
 }
 
-pub fn run_source(app: &Arc<App>, source: &str) -> Result<()> {
+/// An image file or address, and what to call it.
+#[derive(Debug, PartialEq)]
+struct Photo {
+    place: String,
+    name: String,
+}
+
+impl Photo {
+    fn file(path: &Path) -> Photo {
+        Photo {
+            place: path.to_string_lossy().into_owned(),
+            name: file_name(path),
+        }
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// What a source given by the user turns out to be.
+enum Given {
+    Photos(Vec<Photo>),
+    Film(PathBuf),
+    Live(Source),
+}
+
+fn given(source: &str) -> Result<Given> {
     if !source.is_empty() && source.bytes().all(|b| b.is_ascii_digit()) {
-        return Live::run(
-            app.clone(),
-            Source::Camera(source.parse().context("no such camera")?),
-        );
+        let number = source.parse().context("no such camera")?;
+        return Ok(Given::Live(Source::Camera(number)));
     }
     if let Some((_, rest)) = source.split_once("://") {
         let place = rest.split(['?', '#']).next().unwrap_or_default();
         let path = Path::new(place.find('/').map_or("", |i| &place[i..]));
         if is_image(path) {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            return app.image(&images::load_image(source)?, &name);
+            return Ok(Given::Photos(vec![Photo {
+                place: source.to_owned(),
+                name: file_name(path),
+            }]));
         }
-        return Live::run(app.clone(), Source::Stream(source.to_owned()));
+        return Ok(Given::Live(Source::Stream(source.to_owned())));
     }
     let path = match (source.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => Path::new(&home).join(rest),
@@ -328,29 +398,48 @@ pub fn run_source(app: &Arc<App>, source: &str) -> Result<()> {
         if files.is_empty() {
             bail!("no images in {}", path.display());
         }
-        for file in &files {
-            if let Err(e) = load_and_read(app, file) {
-                app.count_error();
-                log(format!("error: {e:#}"));
-            }
-        }
-        return Ok(());
+        return Ok(Given::Photos(
+            files.iter().map(|f| Photo::file(f)).collect(),
+        ));
     }
     ensure!(path.exists(), "no such file: {source}");
-    if is_image(&path) {
-        load_and_read(app, &path)
+    Ok(if is_image(&path) {
+        Given::Photos(vec![Photo::file(&path)])
     } else {
-        app.video_file(&path)
-    }
+        Given::Film(path)
+    })
 }
 
-fn load_and_read(app: &App, path: &Path) -> Result<()> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    app.image(&images::load_image(&path.to_string_lossy())?, &name)
+/// Go through the sources in order. Photos that follow each other are done together, whether they
+/// were given one by one or as folders. Problems are reported and counted.
+pub fn run_sources(app: &Arc<App>, sources: &[String]) {
+    let mut photos = Vec::new();
+    for source in sources {
+        let other = match given(source) {
+            Ok(Given::Photos(more)) => {
+                photos.extend(more);
+                continue;
+            }
+            other => other,
+        };
+        app.photos(&std::mem::take(&mut photos));
+        let done = other.and_then(|other| match other {
+            Given::Photos(_) => Ok(()), // dealt with above
+            Given::Film(path) => app.video_file(&path),
+            Given::Live(source) => Live::run(app.clone(), source),
+        });
+        if let Err(e) = done {
+            app.count_error();
+            log(format!("error: {e:#}"));
+        }
+    }
+    app.photos(&photos);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -365,5 +454,56 @@ mod tests {
     fn pictures_are_known_by_their_names() {
         assert!(is_image(Path::new("a/IMG_1.HEIC")) && is_image(Path::new("b.jpeg")));
         assert!(!is_image(Path::new("tour.mp4")) && !is_image(Path::new("jpg")));
+    }
+    #[test]
+    fn one_is_used_while_the_next_is_made() {
+        let (began, begun) = mpsc::channel();
+        let making = (0..4).inspect(|&n| began.send(n).unwrap());
+        let mut used = Vec::new();
+        let list = &mut used;
+        overlapping(making, move |n| {
+            // Only ends if the next one is begun meanwhile.
+            while n < 3 && begun.recv_timeout(Duration::from_secs(10)).unwrap() <= n {}
+            list.push(n);
+        });
+        assert_eq!(used, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn no_more_than_one_is_made_ahead() {
+        let (made, used) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let making = (0..20).inspect(|_| {
+            let made = made.fetch_add(1, Ordering::SeqCst) + 1;
+            // This one, the one in use, and one whose use ended but isn't counted yet.
+            assert!(made - used.load(Ordering::SeqCst) <= 3);
+        });
+        overlapping(making, |_| {
+            thread::sleep(Duration::from_millis(2));
+            used.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(used.into_inner(), 20);
+    }
+
+    #[test]
+    fn folders_give_their_photos_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        assert!(given(folder).is_err()); // nothing in it
+        for name in ["b.JPG", "a.heic", "notes.txt", "tour.mp4"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let names = |source: &str| match given(source).unwrap() {
+            Given::Photos(photos) => photos.into_iter().map(|p| p.name).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(names(folder), ["a.heic", "b.JPG"]);
+        assert_eq!(names(&format!("{folder}/b.JPG")), ["b.JPG"]);
+        assert_eq!(names("https://example.com/shelf.png?size=2"), ["shelf.png"]);
+        let film = given(&format!("{folder}/tour.mp4")).unwrap();
+        assert!(matches!(film, Given::Film(_)));
+        assert!(matches!(given("1"), Ok(Given::Live(Source::Camera(1)))));
+        let stream = given("rtsp://host/stream").unwrap();
+        assert!(matches!(stream, Given::Live(Source::Stream(_))));
+        assert!(given("missing.jpg").is_err());
     }
 }

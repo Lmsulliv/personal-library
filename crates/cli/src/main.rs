@@ -5,7 +5,7 @@ use std::process::{ExitCode, exit};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bookspotter::app::{App, Options, lock, run_source};
+use bookspotter::app::{App, Options, lock, run_sources};
 use bookspotter::live::{INTERRUPTED, RUNNING};
 use bookspotter_core::log;
 use clap::Parser;
@@ -92,12 +92,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    for source in &args.sources {
-        if let Err(e) = run_source(&app, source) {
-            app.count_error();
-            log(format!("error: {e:#}"));
-        }
-    }
+    run_sources(&app, &args.sources);
     app.library.stop();
     let results = lock(&app.results);
     if let Err(e) = results.save() {

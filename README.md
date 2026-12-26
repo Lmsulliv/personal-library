@@ -142,6 +142,7 @@ Open Library couldn't match is sent there too.
   Export Unmodified Original. Crowded photos under 1600 pixels on the long side get a warning.
 - New lookups are limited to about one a second on each site (three on Open Library with an email), so a crowded shelf
   can take a few minutes the first time. A copy of Open Library on this computer has no such limit.
+  With several photos, each one's lookups are made while the next is read, which hides most of the wait.
 - Guesses are often wrong. If neighbours have nothing useful in common, no guess is made.
 - Books missing from Open Library (and Hardcover, if set up) are not identified; `-v` shows their text.
 - The percentage is a text-match score, not a probability. Books with nearly the

@@ -212,7 +212,7 @@ impl Reader {
         Ok(combine_boxes(&views, lines, self.detector.cuts))
     }
 
-    /// Read one spine again, much enlarged, a slice at a time. `detail` is as for `read`.
+    /// Read one spine again, much enlarged, in slices that overlap. `detail` is as for `read`.
     pub fn zoom(&mut self, image: &Mat, bbox: Rect, detail: bool) -> Result<Vec<String>> {
         let [x1, y1, x2, y2] = bbox;
         let slack = 0.06 * (x2 - x1).min(y2 - y1); // outlines are tight; don't clip letters
@@ -234,8 +234,7 @@ impl Reader {
         } else {
             vec![(0.0, 1.0)]
         };
-        let mut found = Vec::new();
-        let ocr = self.text.get(detail)?;
+        let mut pictures = Vec::with_capacity(slices.len());
         for (a, b) in slices {
             let start = (a * f64::from(h)) as i64;
             let end = ((b * f64::from(h)) as i64).max(start + 4);
@@ -263,10 +262,16 @@ impl Reader {
                 -1,
                 &no_array(),
             )?;
-            let texts = ocr.read(&clear)?.into_iter().map(|reading| reading.text);
-            found.extend(texts.filter(|t| t.trim_matches(is_space).chars().count() >= 3));
+            pictures.push(clear);
         }
-        Ok(found)
+        if pictures.is_empty() {
+            return Ok(Vec::new());
+        }
+        let readings = self.text.get(detail)?.read(&spines::grid(&pictures)?)?;
+        let texts = readings.into_iter().map(|reading| reading.text);
+        Ok(texts
+            .filter(|t| t.trim_matches(is_space).chars().count() >= 3)
+            .collect())
     }
 }
 

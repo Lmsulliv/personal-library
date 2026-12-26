@@ -211,6 +211,33 @@ fn sheet(spots: Vec<(Strip, i32, i32)>) -> Result<Sheet> {
     Ok(Sheet { image, places })
 }
 
+/// Some pictures side by side, for reading all at once. By itself, each would be enlarged to
+/// `LOWEST` first, and finding text in that takes far longer than reading it.
+pub fn grid(pictures: &[Mat]) -> Result<Mat> {
+    let most = |side: fn(&Mat) -> i32| pictures.iter().map(side).max().unwrap_or(0) + GAP;
+    let (wide, high) = (most(Mat::cols), most(Mat::rows));
+    let count = pictures.len() as i32;
+    let full = |side: i32| ((side + GAP).max(LOWEST) + 31) / 32 * 32;
+    let size = |across: i32| {
+        let down = (count + across - 1) / across;
+        Size::new(full(across * wide), full(down * high))
+    };
+    // As square as can be, since very long images are shrunk.
+    let shape = |&across: &i32| {
+        let Size { width, height } = size(across);
+        (width.max(height), width.min(height))
+    };
+    let across = (1..=count).min_by_key(shape).unwrap_or(1);
+    let grey = Scalar::all(127.0);
+    let mut image = Mat::new_size_with_default(size(across), CV_8UC3, grey)?;
+    for (i, picture) in (0..).zip(pictures) {
+        let (x, y) = (GAP + i % across * wide, GAP + i / across * high);
+        let on = Pixels::new(x, y, picture.cols(), picture.rows());
+        picture.copy_to(&mut Mat::roi_mut(&mut image, on)?)?;
+    }
+    Ok(image)
+}
+
 #[cfg(test)]
 mod tests {
     use opencv::core::{Point, Vec3b};
@@ -316,6 +343,32 @@ mod tests {
         }
         assert!(count[..150].iter().all(|&n| n == 2));
         assert_eq!(count[150..], [1, 0, 0]);
+    }
+
+    #[test]
+    fn a_grid_holds_every_picture_whole() {
+        for (count, width, height, size) in [
+            (9, 300, 362, (992, 1152)), // the slices of a usual spine: three by three
+            (9, 880, 1360, (2720, 4160)), // of a thick one: not one long row
+            (1, 900, 130, (960, 736)),  // a book lying flat
+            (2, 100, 100, (736, 736)),
+        ] {
+            let pictures: Vec<Mat> = (0..count)
+                .map(|i| {
+                    let colour = Scalar::new(f64::from(i), 0.0, 255.0, 0.0);
+                    Mat::new_rows_cols_with_default(height, width, CV_8UC3, colour).unwrap()
+                })
+                .collect();
+            let grid = grid(&pictures).unwrap();
+            assert_eq!((grid.cols(), grid.rows()), size);
+            let mut seen = vec![0; count as usize];
+            for pixel in grid.data_typed::<Vec3b>().unwrap() {
+                if let [i, 0, 255] = pixel.0 {
+                    seen[usize::from(i)] += 1;
+                }
+            }
+            assert!(seen.iter().all(|&n| n == width * height), "{seen:?}");
+        }
     }
 
     #[test]
