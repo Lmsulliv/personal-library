@@ -19,6 +19,7 @@ __pycache__/
 # Scan output
 /results/
 /scanned/
+/review/
 
 # Empty clone with its own .git
 /personal-library/

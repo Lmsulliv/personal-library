@@ -1,6 +1,7 @@
 //! Which book is it: catalogues, memory, and evidence from the books around it.
 
 pub mod catalogue;
+mod closest;
 pub mod dump;
 mod gap;
 pub mod local;
@@ -15,6 +16,7 @@ mod tests;
 use bookspotter_core::{Look, Rect, Tint};
 
 pub use catalogue::{Catalogue, Hardcover, LookupFailed, OpenLibrary, SavedLookups};
+pub use closest::closest;
 pub use local::LocalLibrary;
 pub use memory::Memory;
 pub use second_look::SecondLook;

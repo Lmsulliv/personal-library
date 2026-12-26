@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::dump::{Summary, build};
 use crate::local::{isbn_core, isbn_from_core};
-use crate::{LocalLibrary, OpenLibrary};
+use crate::{LocalLibrary, OpenLibrary, closest};
 
 const DATE: &str = "2026-11-30";
 
@@ -291,6 +291,35 @@ fn books_are_found_though_letters_were_misread() {
     assert!(look(&["RICK RIORDNN"]).is_none());
     assert!(look(&["THE MARSH OF ATHOL", "RICHARD RIDLEY"]).is_none());
     assert!(web.sent().is_empty());
+}
+
+#[test]
+fn typed_books_are_found_though_misspelled_or_unfinished() {
+    let (_folder, library) = library();
+    let first = |typed: &str| {
+        let docs = closest(typed, library.typed(typed).unwrap());
+        docs.first()
+            .map(|d| d["key"].as_str().unwrap()[9..].to_string())
+    };
+    let mark = Some("3W".to_string());
+    for typed in [
+        "mark of athena",
+        "teh mrak of athenna",
+        "riordan athina",
+        "mark ath",
+        "the mark of a",
+        "markofathena",
+        "mark of athena xyzzy",
+        "rick roirdan mark",
+    ] {
+        assert_eq!(first(typed), mark, "{typed}");
+    }
+    assert_eq!(first("dnue frank herbret").as_deref(), Some("1W"));
+    assert_eq!(first("dune arrakis").as_deref(), Some("1W")); // in the subtitle
+    assert_eq!(first("therese raquim").as_deref(), Some("5W"));
+    assert_eq!(first("heros of olimpus lost").as_deref(), Some("4W")); // by its series
+    assert_eq!((first(""), first("...")), (None, None));
+    assert_eq!(first("xyzzy"), None);
 }
 
 #[test]

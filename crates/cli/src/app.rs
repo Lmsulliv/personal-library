@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
 use std::thread;
 
 use anyhow::{Context, Result, bail, ensure};
+use bookspotter_core::matching::identity;
 use bookspotter_core::{Book, Found, Look, Rect, Region, Tint, log};
 use bookspotter_lookup::{
     Catalogue, CoverColours, Hardcover, LocalLibrary, Memory, OpenLibrary, SavedLookups, Scene,
@@ -21,6 +22,7 @@ use regex::Regex;
 use crate::annotate::annotate;
 use crate::live::Live;
 use crate::output::{Results, small_photo};
+use crate::review::{Review, fingerprint};
 
 const IMAGE_EXTS: [&str; 9] = [
     "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "heic", "heif",
@@ -31,6 +33,7 @@ const VIDEO_EXTS: [&str; 1] = ["mov"];
 pub struct Options {
     pub output: Option<PathBuf>,
     pub annotate: Option<PathBuf>,
+    pub review: Option<PathBuf>,
     pub interval: f64,
     pub detail: bool,
     pub no_guess: bool,
@@ -47,6 +50,7 @@ pub struct App {
     pub library: Arc<OpenLibrary>,
     pub second_look: Mutex<SecondLook>,
     pub results: Mutex<Results>,
+    review: Option<Review>,
     errors: AtomicUsize,
     written: Mutex<HashSet<PathBuf>>,
 }
@@ -116,25 +120,37 @@ fn contact_email(setting: Option<String>) -> String {
     email
 }
 
+/// The answers saved from earlier lookups.
+pub fn saved_lookups() -> Arc<SavedLookups> {
+    Arc::new(SavedLookups::open(
+        &files::cache_dir().join("lookups.sqlite"),
+    ))
+}
+
+/// Open Library: the copy on this computer if there is one, unless told to go online.
+pub fn open_library(saved: Arc<SavedLookups>, online: bool) -> OpenLibrary {
+    let email = contact_email(std::env::var("OPENLIBRARY_EMAIL").ok());
+    let local = if online {
+        None
+    } else {
+        LocalLibrary::open(&files::cache_dir().join(LocalLibrary::FOLDER))
+    };
+    if let Some(local) = &local {
+        let (books, date) = (local.books() as f64 / 1e6, local.date());
+        log(format!(
+            "Using the copy of Open Library on this computer: {books:.1} million books, from {date}."
+        ));
+    }
+    OpenLibrary::new(Some(saved), &email, Some(Arc::new(Covers))).with_local(local)
+}
+
 impl App {
     pub fn new(options: Options) -> Result<App> {
+        let review = options.review.as_deref().map(Review::open).transpose()?;
         let reader = Reader::new(&crate::trained_model())?;
         let cache = files::cache_dir();
-        let saved = Arc::new(SavedLookups::open(&cache.join("lookups.sqlite")));
-        let email = contact_email(std::env::var("OPENLIBRARY_EMAIL").ok());
-        let local = if options.online {
-            None
-        } else {
-            LocalLibrary::open(&cache.join(LocalLibrary::FOLDER))
-        };
-        if let Some(local) = &local {
-            let (books, date) = (local.books() as f64 / 1e6, local.date());
-            log(format!(
-                "Using the copy of Open Library on this computer: {books:.1} million books, from {date}."
-            ));
-        }
-        let library = OpenLibrary::new(Some(saved.clone()), &email, Some(Arc::new(Covers)));
-        let library = Arc::new(library.with_local(local));
+        let saved = saved_lookups();
+        let library = Arc::new(open_library(saved.clone(), options.online));
         let token = std::env::var("HARDCOVER_TOKEN")
             .unwrap_or_default()
             .trim()
@@ -161,6 +177,7 @@ impl App {
             library,
             second_look: Mutex::new(second_look),
             results: Mutex::new(results),
+            review,
             errors: AtomicUsize::new(0),
             written: Mutex::new(HashSet::new()),
         })
@@ -263,14 +280,18 @@ impl App {
             read().map_err(failed).ok()
         });
         overlapping(read, |(photo, image, regions)| {
-            if let Err(e) = self.photo(&image, regions, &photo.name) {
+            if let Err(e) = self.photo(&image, regions, photo) {
                 failed(e);
             }
         });
     }
 
-    fn photo(&self, image: &Mat, regions: Vec<Region>, name: &str) -> Result<()> {
+    fn photo(&self, image: &Mat, regions: Vec<Region>, photo: &Photo) -> Result<()> {
+        let name = photo.name.as_str();
         let found = self.look_up(image, regions, name, true, true)?;
+        if let Some(review) = &self.review {
+            review.add(&photo.id()?, name, image, &found)?;
+        }
         if found.iter().all(|(_, b)| b.is_none()) {
             log(format!(
                 "{name}: no books identified ({} candidate(s), use -v for the text read)",
@@ -308,6 +329,12 @@ impl App {
         };
         let step = ((fps * self.options.interval).round_ties_even() as u64).max(1);
         let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // For review: which frames are whose, and the books already queued from this video.
+        let id = fingerprint(format!("{name} {}", std::fs::metadata(path)?.len()).as_bytes());
+        let mut queued = HashSet::new();
+        if let Some(review) = &self.review {
+            review.drop_film(&id)?;
+        }
         let mut n = 0;
         while video.grab()? {
             if n % step == 0 {
@@ -317,7 +344,17 @@ impl App {
                     let detail = self.options.detail;
                     let regions = lock(&self.reader).read(&frame, detail)?;
                     let place = format!("{name}@{}:{:02}", t / 60, t % 60);
-                    self.look_up(&frame, regions, &place, detail, false)?;
+                    let found = self.look_up(&frame, regions, &place, detail, false)?;
+                    if let Some(review) = &self.review {
+                        // A book is in many frames; seeing it once is enough.
+                        let new = |(_, book): &&Found| {
+                            book.as_ref().is_some_and(|b| queued.insert(identity(b)))
+                        };
+                        let new: Vec<&Found> = found.iter().filter(new).collect();
+                        if !new.is_empty() {
+                            review.add(&format!("{id}-{n}"), &place, &frame, new)?;
+                        }
+                    }
                 }
             }
             n += 1;
@@ -360,6 +397,15 @@ impl Photo {
             place: path.to_string_lossy().into_owned(),
             name: file_name(path),
         }
+    }
+
+    /// Stays the same if the file is moved or renamed.
+    fn id(&self) -> Result<String> {
+        Ok(if self.place.contains("://") {
+            fingerprint(self.place.as_bytes())
+        } else {
+            fingerprint(&std::fs::read(&self.place)?)
+        })
     }
 }
 

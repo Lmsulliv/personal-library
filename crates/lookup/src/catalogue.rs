@@ -96,6 +96,12 @@ pub trait Catalogue: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Books that someone typing this may be looking for, in no particular order: see `closest`.
+    /// Spelling mistakes are only seen through with a copy of the catalogue on this computer.
+    fn typed(&self, text: &str) -> Result<Vec<Value>, LookupFailed> {
+        as_typed(self, text)
+    }
+
     fn identify(&self, region: &Region, tries: usize) -> Identified {
         if let Some(isbn) = &region.isbn
             && let Some(doc) = self
@@ -327,6 +333,18 @@ pub(crate) fn books(docs: &[Value]) -> impl Iterator<Item = Book> {
     docs.iter()
         .filter(|d| title(d).is_some())
         .map(|d| book(d, 0.0))
+}
+
+/// The books that have all these words, the last of which may not be typed to its end yet.
+fn as_typed<C: Catalogue + ?Sized>(library: &C, text: &str) -> Result<Vec<Value>, LookupFailed> {
+    // Only words, as catalogues give a meaning to some signs.
+    let wanted = words(text).join(" ");
+    let ask = |q: &str| library.get(&[("q", q), ("limit", "50")]);
+    let mut docs = ask(&wanted)?.to_vec();
+    if wanted.rsplit(' ').next().is_some_and(|w| length(w) >= 3) {
+        docs.extend(ask(&format!("{wanted}*"))?.iter().cloned());
+    }
+    Ok(docs)
 }
 
 /// The same without repeats, each where it first came.
@@ -775,6 +793,13 @@ impl Catalogue for OpenLibrary {
     fn misread(&self, words: &[String]) -> Result<Vec<Value>, LookupFailed> {
         self.local()
             .map_or(Ok(Vec::new()), |local| local.misread(words))
+    }
+
+    fn typed(&self, text: &str) -> Result<Vec<Value>, LookupFailed> {
+        if let Some(local) = &self.local {
+            return local.typed(text);
+        }
+        as_typed(self, text)
     }
 
     /// Stays at none with a copy on this computer, where there is no need to save effort.

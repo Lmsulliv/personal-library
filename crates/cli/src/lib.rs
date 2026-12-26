@@ -4,6 +4,7 @@ pub mod annotate;
 pub mod app;
 pub mod live;
 pub mod output;
+pub mod review;
 pub mod score;
 
 use std::path::{Path, PathBuf};

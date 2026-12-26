@@ -58,6 +58,7 @@ Hardcover and say so. To turn Hardcover off, remove the line.
 | --- | --- |
 | `-o FILE` | save the books found as `.csv` or `.json` (overwrites the file) |
 | `-a DIR` | save copies of images with the books outlined |
+| `-r DIR` | queue the books found for [checking by hand](#checking-the-books) |
 | `--detail` | read video frames as closely as images: finds small spines, but each frame takes seconds |
 | `--no-guess` | only report confirmed books |
 | `--interval N` | seconds between analysed video frames (default 0.5) |
@@ -161,6 +162,42 @@ Open Library couldn't match is sent there too.
 - The ISBN is that of the edition only when it came from a barcode. Otherwise it
   is one of the ISBNs listed for the title.
 
+## Checking the books
+
+Scan with `-r` to queue every outline, recognised or not, then go through them one at a time in the browser:
+
+    target/release/bookspotter toScan -r review
+    target/release/review_books review
+
+Both can run at once: books appear on the page as each photo is done. Each one is shown in its photo, and laid level
+if it is a spine, with these choices:
+
+| Key | Verdict |
+| --- | --- |
+| `C` | correct |
+| `W` | wrong: search for the right book, or type it in. Also sets the book for an outline that wasn't identified |
+| `U` | unknown: there is no telling which book it is |
+| `B` | bad outline: not one whole book |
+
+At first only guesses and outlines that weren't identified are shown, as those need checking most. The menus above the
+book choose others: identified ones, guesses or unidentified ones only, or everything, from one photo or all.
+
+The search for the right book sees through spelling mistakes, half-typed words and missing spaces, and puts the closest
+match first. Of books with the same title, those by the author with the most books in the photo come first. (openlibrary.org,
+which is asked if there is no copy of it on this computer, needs the words spelled right.)
+
+`Z` undoes, `←` and `→` go back and skip, `A` shows the whole photo and `F` turns the spine over. The table at the
+bottom counts the verdicts, with the share of identified books and guesses that were right.
+
+Verdicts are saved at once, in `verdicts.json` in the same folder, and are never changed by scanning. After changing the program,
+scan the same photos into the same folder again: outlines in the same place are marked from the earlier verdicts, right or wrong
+by the book you said it was, and only the rest wait for review. Renaming or moving a photo doesn't matter, but editing
+it makes it a new one.
+
+In a video, each book recognised is queued once, from the first frame it was seen in; outlines that weren't identified are left out.
+Webcams and streams aren't queued. The page can only be opened on this computer. It searches the copy of Open Library
+if there is one, and otherwise openlibrary.org. Verdicts don't change what is remembered from earlier scans.
+
 ## Checking the outlines
 
 `outlines/truth.json` holds the 555 books marked by hand in seven photos in `toScan`, plus areas too
@@ -203,7 +240,7 @@ the general one finds 466 with 45. The least scores a find needs (`TRAINED_CUTS`
 | `crates/ocr` | reads text: a port of the parts of [RapidOCR](https://github.com/RapidAI/RapidOCR) that are needed |
 | `crates/vision` | finds books, fits outlines, reads barcodes and picture files |
 | `crates/lookup` | Open Library (online, or a copy made from its monthly files), Hardcover, memory, and guessing from neighbours |
-| `crates/cli` | the `bookspotter`, `index_books` and `score_outlines` programs, and live video |
+| `crates/cli` | the `bookspotter`, `review_books`, `index_books` and `score_outlines` programs, and live video |
 | `crates/crops`, `training` | tuning the detector |
 
 Tests: `cargo test`, and `cargo test --release --manifest-path training/Cargo.toml --target-dir target/training`

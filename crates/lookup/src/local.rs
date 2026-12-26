@@ -12,20 +12,23 @@ use bookspotter_core::log;
 use bookspotter_core::matching::{is_alpha, is_stopword, valid_isbn, words};
 use regex::Regex;
 use serde_json::{Value, json};
-use tantivy::collector::TopDocs;
+use tantivy::collector::{Collector, TopDocs};
 use tantivy::query::{
-    BooleanQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query, RegexQuery, TermQuery,
+    BooleanQuery, BoostQuery, DisjunctionMaxQuery, EnableScoring, FuzzyTermQuery, Occur,
+    PhraseQuery, Query, QueryClone, RegexQuery, TermQuery,
 };
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions,
 };
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use tantivy::{
-    DocId, Index, IndexReader, ReloadPolicy, Score, Searcher, SegmentReader, TantivyDocument, Term,
+    DocAddress, DocId, Executor, Index, IndexReader, ReloadPolicy, Score, Searcher, SegmentReader,
+    TantivyDocument, Term,
 };
 
 use crate::LookupFailed;
 use crate::catalogue::Params;
+use crate::closest::{UNFINISHED, apart, other_ending, slips};
 
 /// Goes up when an index made by an older version can no longer be used.
 const VERSION: u64 = 2;
@@ -48,6 +51,19 @@ const SMALL_PART: u32 = 10_000;
 const SHORTEST: usize = 4;
 /// The most real words to try for a misread one.
 const SPELLINGS: usize = 12;
+/// The same for a word that someone typed, for which a fast answer matters more.
+const TYPED: usize = 16;
+/// Books to choose the closest from: this many that have many editions, and this many that needn't.
+const CANDIDATES: usize = 150;
+/// If fewer than this have every word typed, books that lack some are looked at too.
+const PLENTY: usize = 60;
+/// A last word with fewer letters than this may become nearly any word.
+const TELLING: usize = 3;
+const HELPERS: usize = 4;
+/// Typed words that are kept in mind.
+const MOST_KNOWN: usize = 2000;
+/// The most words of a search that are used.
+const MOST_TYPED: usize = 12;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Fields {
@@ -96,7 +112,7 @@ impl Fields {
 
 /// A text's words as they are in the index: those that matching compares, less the s of plurals,
 /// as spines are often cut off there.
-fn folded(text: &str) -> Vec<String> {
+pub(crate) fn folded(text: &str) -> Vec<String> {
     let mut words = words(text);
     for word in &mut words {
         if word.len() > 3 && word.ends_with('s') && !word.ends_with("ss") {
@@ -178,6 +194,9 @@ pub(crate) fn isbn_from_core(core: u64) -> String {
     format!("{isbn}{}", (10 - sum % 10) % 10)
 }
 
+/// Words, and what each counts for in a search.
+type Weighed = Vec<(String, Score)>;
+
 pub struct LocalLibrary {
     reader: IndexReader,
     fields: Fields,
@@ -187,6 +206,9 @@ pub struct LocalLibrary {
     vocabulary: OnceLock<Vec<(String, u64)>>,
     /// What `respelled` found before.
     spellings: Mutex<HashMap<String, Vec<String>>>,
+    /// What `near` found before, as each letter typed searches for all the words again.
+    near: Mutex<HashMap<(String, bool), Weighed>>,
+    helpers: OnceLock<Executor>,
 }
 
 /// A word as it was read, for comparing many others with it.
@@ -261,6 +283,8 @@ impl LocalLibrary {
             date: note["dump"].as_str().unwrap_or_default().into(),
             vocabulary: OnceLock::new(),
             spellings: Mutex::default(),
+            near: Mutex::default(),
+            helpers: OnceLock::new(),
         })
     }
 
@@ -437,6 +461,176 @@ impl LocalLibrary {
         search().map_err(|e| LookupFailed(format!("local copy of Open Library: {e:#}")))
     }
 
+    /// See `Catalogue::typed`.
+    pub(crate) fn typed(&self, text: &str) -> Result<Vec<Value>, LookupFailed> {
+        self.candidates(text)
+            .map_err(|e| LookupFailed(format!("local copy of Open Library: {e:#}")))
+    }
+
+    fn candidates(&self, text: &str) -> Result<Vec<Value>> {
+        let mut typed = folded(text);
+        typed.truncate(MOST_TYPED);
+        let searcher = self.reader.searcher();
+        let f = &self.fields;
+        let anywhere = [f.title, f.author, f.series_name];
+        // Words like "the" are in millions of books, so only look for them if there is nothing else.
+        let telling = |word: &String| !is_stopword(word);
+        let only_little = !typed.iter().any(telling);
+        let mut wanted: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        // The last word if hardly any of it is typed yet. It favours books but rules none out.
+        let mut start: Option<Box<dyn Query>> = None;
+        for (i, word) in typed.iter().enumerate() {
+            let last = i + 1 == typed.len();
+            if !telling(word) && !only_little {
+                continue;
+            }
+            let mut ways: Vec<Box<dyn Query>> = Vec::new();
+            for (real, weight) in self.near(&searcher, word, last)? {
+                let terms = anywhere.map(|field| scored(Term::from_field_text(field, &real)));
+                let any = DisjunctionMaxQuery::new(terms.into());
+                ways.push(Box::new(BoostQuery::new(Box::new(any), weight)));
+            }
+            ways.push(exactly(Term::from_field_text(f.subtitle, word)));
+            // One word typed as two, or two as one.
+            let pairs = [
+                i.checked_sub(1).map(|b| (b, i)),
+                (!last).then_some((i, i + 1)),
+            ];
+            for (a, b) in pairs.into_iter().flatten() {
+                let joined = format!("{}{}", typed[a], typed[b]);
+                ways.push(scored(Term::from_field_text(f.title, &joined)));
+            }
+            if let Some(parts) = self.split(word) {
+                let parts = parts.into_iter().filter(|p| !is_stopword(p));
+                let parts = self.every(&anywhere, &parts.collect::<Vec<_>>().join(" "));
+                ways.extend(both(parts));
+            }
+            let ways = Box::new(DisjunctionMaxQuery::new(ways));
+            if last && word.chars().count() < TELLING && !wanted.is_empty() {
+                start = Some(ways);
+            } else {
+                wanted.push((Occur::Should, ways));
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Books with every word if there are plenty. If not, one word in three may be wrong
+        // altogether, or in a part of the title that isn't known. If need be, any
+        // one word will do.
+        let all = wanted.len();
+        let mut query = BooleanQuery::with_minimum_required_clauses(wanted, all);
+        let search = |query: &BooleanQuery| {
+            let best = (popular(CANDIDATES, POPULARITY), popular(CANDIDATES, 1.0));
+            let mut parts: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, query.box_clone())];
+            parts.extend(start.iter().map(|start| (Occur::Should, start.box_clone())));
+            let query = BooleanQuery::new(parts);
+            let scoring = EnableScoring::enabled_from_searcher(&searcher);
+            searcher.search_with_executor(&query, &best, self.helpers(), scoring)
+        };
+        let (mut famous, mut others) = search(&query)?;
+        for least in [all - all.div_ceil(3), 1] {
+            if famous.len() < PLENTY && (1..all).contains(&least) {
+                query.set_minimum_number_should_match(least);
+                let more = search(&query)?;
+                famous.extend(more.0);
+                others.extend(more.1);
+            }
+        }
+        let mut places: Vec<DocAddress> = Vec::new();
+        places.extend(famous.into_iter().chain(others).map(|(_, place)| place));
+        places.sort();
+        places.dedup();
+        self.answers(&searcher, places)
+    }
+
+    /// Threads that share the work of one search for something typed.
+    fn helpers(&self) -> &Executor {
+        self.helpers.get_or_init(|| {
+            Executor::multi_thread(HELPERS, "search").unwrap_or_else(|_| Executor::single_thread())
+        })
+    }
+
+    /// Words in titles, authors and series that someone may have meant by one they typed, and what
+    /// each should count for. Unlike `respelled` it knows the rare ones too.
+    fn near(&self, searcher: &Searcher, word: &str, begun: bool) -> Result<Weighed> {
+        let f = &self.fields;
+        let known = || self.near.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (word.to_owned(), begun);
+        if let Some(near) = known().get(&key) {
+            return Ok(near.clone());
+        }
+        let slips = slips(word);
+        let query = |field, begun: bool| {
+            let term = Term::from_field_text(field, word);
+            if begun {
+                FuzzyTermQuery::new_prefix(term, slips.min(1), true)
+            } else {
+                FuzzyTermQuery::new(term, slips, true)
+            }
+        };
+        // How far each word is from it, and how many books have it.
+        let mut found: HashMap<String, (f64, u64)> = HashMap::new();
+        let longer = begun && word.chars().count() >= 2;
+        for longer in [false, true].into_iter().take(1 + usize::from(longer)) {
+            let fields = [f.title, f.author, f.series_name].into_iter();
+            let places =
+                fields.flat_map(|f| searcher.segment_readers().iter().map(move |s| (f, s)));
+            let list = |(field, segment): (Field, &SegmentReader)| {
+                let index = segment.inverted_index(field)?;
+                let automaton = query(field, longer).automaton()?;
+                let mut words = index.terms().search(automaton).into_stream()?;
+                let mut list = Vec::new();
+                while let Some((real, info)) = words.next() {
+                    let real = String::from_utf8_lossy(real).into_owned();
+                    list.push((real, u64::from(info.doc_freq)));
+                }
+                Ok(list)
+            };
+            let mut uses: HashMap<String, u64> = HashMap::new();
+            for (real, count) in self.helpers().map(list, places)?.into_iter().flatten() {
+                *uses.entry(real).or_default() += count;
+            }
+            for (real, uses) in uses {
+                let apart = apart(word, &real, begun);
+                found.insert(real, (apart, uses));
+            }
+        }
+        if let Some(other) = other_ending(word)
+            && let Some(uses) = self.uses(searcher, &other).filter(|&n| n > 0)
+        {
+            found.insert(other, (UNFINISHED, uses));
+        }
+        let uses = found.remove(word).map_or(0, |(_, uses)| uses);
+        let (mut longer, mut others): (Vec<_>, Vec<_>) =
+            found.into_iter().partition(|(_, (apart, _))| *apart < 1.0);
+        let likely = |(_, (apart, uses)): &(String, (f64, u64))| (*uses as f64).ln() - 3.0 * apart;
+        // The word itself always counts, however rare. Those that only go on from it have places of
+        // their own, or common words that are a letter away would leave none.
+        let mut near = vec![(word.to_owned(), (0.0, uses))];
+        for words in [&mut longer, &mut others] {
+            words.sort_by(|a, b| likely(b).total_cmp(&likely(a)));
+            near.extend(words.drain(..).take(TYPED));
+        }
+        // The index has rare words count for more, but one isn't likelier to be meant for that. So
+        // let all of them count as much as the commonest.
+        let books = searcher.num_docs() as f64;
+        let rarity = |uses: u64| (1.0 + books / (uses as f64 + 0.5)).ln();
+        let least = near.iter().map(|(_, (_, uses))| rarity(*uses));
+        let least = least.fold(f64::INFINITY, f64::min);
+        let weighed = near.into_iter().map(|(real, (apart, uses))| {
+            let weight = least / rarity(uses) / (1.0 + apart);
+            (real, weight as Score)
+        });
+        let near: Weighed = weighed.collect();
+        let mut known = known();
+        if known.len() >= MOST_KNOWN {
+            known.clear();
+        }
+        known.insert(key, near.clone());
+        Ok(near)
+    }
+
     fn find(&self, params: Params) -> Result<Vec<Value>> {
         let mut limit = USUAL;
         let mut wanted: Vec<Box<dyn Query>> = Vec::new();
@@ -462,17 +656,18 @@ impl LocalLibrary {
 
     /// The answers that fit a query best, with books that have many editions first among equals.
     fn best(&self, query: &dyn Query, limit: usize) -> Result<Vec<Value>> {
-        let best = TopDocs::with_limit(limit).tweak_score(|segment: &SegmentReader| {
-            let editions = segment.fast_fields().u64("editions");
-            let editions = editions.map(|column| column.first_or_default_col(0)).ok();
-            move |doc: DocId, score: Score| {
-                let editions = editions.as_ref().map_or(0, |e| e.get_val(doc));
-                score + POPULARITY * (1.0 + editions as Score).ln()
-            }
-        });
         let searcher = self.reader.searcher();
+        let best = searcher.search(query, &popular(limit, POPULARITY))?;
+        self.answers(&searcher, best.into_iter().map(|(_, place)| place))
+    }
+
+    fn answers(
+        &self,
+        searcher: &Searcher,
+        places: impl IntoIterator<Item = DocAddress>,
+    ) -> Result<Vec<Value>> {
         let mut answers = Vec::new();
-        for (_, place) in searcher.search(query, &best)? {
+        for place in places {
             let doc: TantivyDocument = searcher.doc(place)?;
             let answer = doc.get_first(self.fields.answer);
             let answer = answer.and_then(|v| tantivy::schema::Value::as_bytes(&v));
@@ -551,6 +746,18 @@ impl LocalLibrary {
         };
         folded(text).into_iter().map(somewhere).collect()
     }
+}
+
+/// Collects the books that fit best. `weight` is how much the number of editions counts.
+fn popular(limit: usize, weight: Score) -> impl Collector<Fruit = Vec<(Score, DocAddress)>> {
+    TopDocs::with_limit(limit).tweak_score(move |segment: &SegmentReader| {
+        let editions = segment.fast_fields().u64("editions");
+        let editions = editions.map(|column| column.first_or_default_col(0)).ok();
+        move |doc: DocId, score: Score| {
+            let editions = editions.as_ref().map_or(0, |e| e.get_val(doc));
+            score + weight * (1.0 + editions as Score).ln()
+        }
+    })
 }
 
 fn both(mut all: Vec<Box<dyn Query>>) -> Option<Box<dyn Query>> {

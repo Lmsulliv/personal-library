@@ -1,0 +1,563 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Book review</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: dark;
+    --stage: #17181a;
+    --panel: #232528;
+    --raised: #2e3135;
+    --line: #41454b;
+    --text: #eceded;
+    --quiet: #a9adb3;
+    --correct: #6fcf87;
+    --wrong: #ff8a7a;
+    --unknown: #8fb8f0;
+    --outline: #f2c14e;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr) 400px;
+    background: var(--stage); color: var(--text);
+    font: 15px/1.45 -apple-system, system-ui, sans-serif;
+  }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--unknown); outline-offset: 2px; }
+
+  /* The photo */
+  #stage { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  #photo { flex: 1; min-height: 0; position: relative; }
+  #photo svg, #level svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #level { height: 132px; position: relative; border-top: 1px solid var(--line); background: #0f1011; }
+  #caption {
+    display: flex; gap: 16px; align-items: center; padding: 8px 16px; color: var(--quiet);
+    border-top: 1px solid var(--line); font-size: 13px;
+  }
+  #caption .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  polygon { fill: none; vector-effect: non-scaling-stroke; }
+  .neighbour { stroke: #fff; stroke-opacity: .35; stroke-width: 1; }
+  .casing { stroke: #000; stroke-opacity: .65; stroke-width: 5; }
+  .this { stroke: var(--outline); stroke-width: 2.5; }
+
+  /* The answer */
+  aside {
+    background: var(--panel); border-left: 1px solid var(--line);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  header { padding: 16px 20px 14px; border-bottom: 1px solid var(--line); }
+  #count { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+  progress { display: block; width: 100%; height: 6px; margin: 8px 0 12px; appearance: none; border: 0; }
+  progress::-webkit-progress-bar { background: var(--raised); border-radius: 3px; }
+  progress::-webkit-progress-value { background: var(--quiet); border-radius: 3px; }
+  progress::-moz-progress-bar { background: var(--quiet); border-radius: 3px; }
+  .filters { display: grid; grid-template-columns: 3fr 2fr; gap: 8px; }
+  select, input {
+    width: 100%; min-width: 0; padding: 7px 9px; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--raised);
+  }
+  main { flex: 1; overflow-y: auto; padding: 20px; }
+  #status { color: var(--quiet); }
+  #given { margin: 6px 0 20px; padding: 6px 0 0; font-weight: 600; }
+  h1 { font-size: 23px; line-height: 1.22; margin: 4px 0 6px; text-wrap: balance; overflow-wrap: anywhere; }
+  p { margin: 0 0 4px; }
+  .quiet { color: var(--quiet); }
+  a { color: var(--unknown); }
+  h2 { font-size: 13px; font-weight: 600; color: var(--quiet); margin: 20px 0 4px; }
+  #text { margin: 0; padding: 0; list-style: none; overflow-wrap: anywhere; }
+
+  .marks { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 24px; }
+  .marks button, .plain {
+    border: 1px solid var(--line); border-radius: 8px; background: var(--raised); padding: 12px;
+    display: flex; justify-content: space-between; align-items: center; text-align: left;
+  }
+  .marks button:hover:not(:disabled), .plain:hover:not(:disabled) { background: #393d42; }
+  button:disabled { opacity: .4; cursor: default; }
+  .marks [data-mark=correct] { --own: var(--correct); }
+  .marks [data-mark=wrong] { --own: var(--wrong); }
+  .marks [data-mark=unknown] { --own: var(--unknown); }
+  .marks [data-mark=bad_outline] { --own: var(--outline); }
+  .marks button { color: var(--own); font-weight: 600; }
+  .marks button[aria-pressed=true] { border-color: var(--own); box-shadow: inset 0 0 0 1px var(--own); }
+  kbd {
+    font: 12px ui-monospace, monospace; color: var(--quiet); border: 1px solid var(--line);
+    border-radius: 4px; padding: 0 5px; min-width: 20px; text-align: center;
+  }
+  .plain { padding: 6px 10px; gap: 8px; }
+
+  /* Choosing the right book */
+  #choose { margin-top: 24px; }
+  .ask { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-weight: 600; }
+  #offers { list-style: none; margin: 8px 0; padding: 0; }
+  #offers li { padding: 8px 10px; border-radius: 6px; cursor: pointer; overflow-wrap: anywhere; }
+  #offers li:hover { background: var(--raised); }
+  #offers li[aria-selected=true] { background: #3b4048; }
+  #offers small { display: block; color: var(--quiet); font-size: 13px; }
+  details { margin: 12px 0; }
+  summary { cursor: pointer; color: var(--unknown); }
+  #typed { display: grid; gap: 8px; margin-top: 8px; }
+
+  footer { padding: 12px 20px; border-top: 1px solid var(--line); }
+  .moves { display: flex; gap: 8px; }
+  .moves .plain { flex: 1; justify-content: center; }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th { font-weight: 400; color: var(--quiet); text-align: right; padding: 2px 0; }
+  th:first-child { text-align: left; }
+  td { text-align: right; }
+  #error { background: #54231d; color: #ffdcd6; padding: 10px 20px; margin: 0; }
+
+  @media (max-width: 820px) {
+    body { height: auto; grid-template-columns: minmax(0, 1fr); }
+    #photo { flex: none; height: 48vh; }
+    #level { height: 96px; }
+    aside { border-left: 0; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<section id="stage" aria-label="Photo">
+  <div id="photo"></div>
+  <div id="level"></div>
+  <div id="caption" hidden>
+    <span class="name"></span>
+    <button class="plain" id="whole">Whole photo <kbd>A</kbd></button>
+    <button class="plain" id="flip">Turn spine <kbd>F</kbd></button>
+  </div>
+</section>
+<aside>
+  <p id="error" role="alert" hidden></p>
+  <header>
+    <div id="count"><span></span><span class="quiet"></span></div>
+    <progress max="1" value="0" aria-label="Reviewed"></progress>
+    <div class="filters">
+      <select id="kind" aria-label="Which books">
+        <option value="unsure">Guesses &amp; unidentified</option>
+        <option value="">All outlines</option>
+        <option value="identified">Identified</option>
+        <option value="guess">Guesses</option>
+        <option value="none">Not identified</option>
+      </select>
+      <select id="where" aria-label="Which photo"><option value="">All photos</option></select>
+    </div>
+  </header>
+  <main>
+    <div id="nothing" hidden><h1></h1><p class="quiet"></p></div>
+    <div id="book" hidden>
+      <div id="status"></div>
+      <h1></h1>
+      <p id="by"></p>
+      <p id="series" class="quiet"></p>
+      <p id="why" class="quiet"></p>
+      <p id="link"><a target="_blank" rel="noreferrer">See it in the catalogue</a></p>
+      <h2>Text read here</h2>
+      <ul id="text"></ul>
+      <p id="given" role="status"></p>
+      <div class="marks">
+        <button data-mark="correct">Correct <kbd>C</kbd></button>
+        <button data-mark="wrong"><span>Wrong</span> <kbd>W</kbd></button>
+        <button data-mark="unknown">Unknown <kbd>U</kbd></button>
+        <button data-mark="bad_outline">Bad outline <kbd>B</kbd></button>
+      </div>
+      <div id="choose" hidden>
+        <div class="ask">
+          <label for="search">Which book is it?</label>
+          <button class="plain" id="cancel">Cancel <kbd>Esc</kbd></button>
+        </div>
+        <input id="search" type="search" placeholder="Title, author, series or ISBN" autocomplete="off"
+               spellcheck="false" role="combobox" aria-expanded="true" aria-controls="offers">
+        <h2 id="offered"></h2>
+        <ul id="offers" role="listbox" aria-label="Books"></ul>
+        <details>
+          <summary>It isn't in the catalogue</summary>
+          <form id="typed">
+            <input name="title" placeholder="Title" aria-label="Title" required autocomplete="off">
+            <input name="author" placeholder="Author" aria-label="Author" autocomplete="off">
+            <button class="plain">Use this book</button>
+          </form>
+        </details>
+      </div>
+    </div>
+  </main>
+  <footer>
+    <div class="moves">
+      <button class="plain" id="back"><kbd>←</kbd> Back</button>
+      <button class="plain" id="undo">Undo <kbd>Z</kbd></button>
+      <button class="plain" id="skip">Skip <kbd>→</kbd></button>
+    </div>
+    <table>
+      <thead><tr><th>Reviewed</th><th>Right</th><th>Wrong</th><th>Unknown</th><th>Outline</th><th>Right %</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </footer>
+</aside>
+<script>
+"use strict";
+const $ = (selector) => document.querySelector(selector);
+const NAMES = {correct: "Correct", wrong: "Wrong", unknown: "Unknown", bad_outline: "Bad outline"};
+const KINDS = {identified: "Identified", guess: "Guesses", none: "Not identified"};
+
+let all = [];        // every outline, in the order scanned; .sheet is its photo
+let current = null;  // id of the one shown
+let busy = false;
+let whole = false, flipped = false;
+const done = [];     // for undo: [{id, mark, truth}] as they were before
+let loaded = "";     // the queue as last received
+
+const kind = (b) => !b.book ? "none" : b.guess ? "guess" : "identified";
+const wanted = (b) => ({"": true, unsure: kind(b) !== "identified"})[$("#kind").value] ?? kind(b) === $("#kind").value;
+const shown = () => all.filter((b) => wanted(b) && (!$("#where").value || b.sheet.id === $("#where").value));
+const now = () => all.find((b) => b.id === current);
+
+function complain(message) {
+  $("#error").textContent = message || "";
+  $("#error").hidden = !message;
+}
+
+async function ask(address, body) {
+  const options = body && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  let reply;
+  try { reply = await fetch(address, options); }
+  catch { throw new Error("review_books isn't running any more. Start it again to go on."); }
+  const answer = await reply.json();
+  if (!reply.ok) throw new Error(answer.error);
+  return answer;
+}
+
+// ------------------------------------------------------------------ the queue
+
+async function load() {
+  const sheets = await ask("/api/queue");
+  const text = JSON.stringify(sheets);
+  if (text === loaded) return false;
+  loaded = text;
+  all = sheets.flatMap((sheet) => sheet.books.map((b) => ({...b, sheet})));
+  const chosen = $("#where").value;
+  const names = sheets.filter((s) => s.books.length).map((s) => new Option(s.name, s.id));
+  $("#where").replaceChildren(new Option("All photos", ""), ...names);
+  $("#where").value = sheets.some((s) => s.id === chosen && s.books.length) ? chosen : "";
+  return true;
+}
+
+/** The next one without a verdict after this place in the list, or else before it. */
+function pending(from = 0) {
+  const list = shown();
+  return [...list.slice(from), ...list.slice(0, from)].find((b) => !b.mark);
+}
+
+function go(book) {
+  const before = now();
+  current = book ? book.id : null;
+  if (!before || !book || before.id !== book.id) { flipped = false; whole = false; choosing(false); }
+  draw();
+}
+
+function move(step) {
+  const list = shown(), at = list.findIndex((b) => b.id === current);
+  const next = at < 0 ? (step < 0 ? list.at(-1) : undefined) : list[at + step];
+  if (next) go(next); else if (step > 0) go(pending());
+}
+
+async function decide(mark, truth) {
+  const book = now();
+  if (!book || busy) return;
+  busy = true;
+  try {
+    await ask("/api/verdict", {id: book.id, mark, book: truth});
+    complain();
+    done.push({id: book.id, mark: book.mark, truth: book.truth});
+    await load();
+    const at = shown().findIndex((b) => b.id === book.id);
+    go(pending(at + 1));
+  } catch (e) { complain(e.message); }
+  busy = false;
+}
+
+async function undo() {
+  if (!done.length || busy) return;
+  busy = true;
+  const last = done.at(-1);
+  try {
+    await ask("/api/verdict", {id: last.id, mark: last.mark, book: last.mark === "wrong" ? last.truth : null});
+    complain();
+    await load();
+    const book = all.find((b) => b.id === last.id);
+    if (book && !shown().includes(book)) $("#kind").value = $("#where").value = "";
+    go(book);
+  } catch (e) { complain(e.message); }
+  done.pop();
+  busy = false;
+  draw();
+}
+
+// ----------------------------------------------------------------- the picture
+
+const SVG = "http://www.w3.org/2000/svg";
+function make(name, attributes, ...children) {
+  const element = document.createElementNS(SVG, name);
+  for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+  element.append(...children);
+  return element;
+}
+const points = (corners) => corners.map((p) => p.join()).join(" ");
+const between = (p, q) => Math.hypot(q[0] - p[0], q[1] - p[1]);
+
+/** A drawing of part of the photo, made once for each photo as decoding one takes a while. */
+function canvas(place, sheet) {
+  const box = $(place);
+  if (box.dataset.sheet !== sheet.id) {
+    const image = make("image", {href: `/pictures/${sheet.id}.jpg`, width: sheet.width, height: sheet.height});
+    box.replaceChildren(make("svg", {role: "img"}, make("g", {}, image, make("g", {class: "outlines"}))));
+    box.dataset.sheet = sheet.id;
+  }
+  const svg = box.firstChild;
+  return {svg, turn: svg.firstChild, outlines: svg.querySelector(".outlines"),
+          aspect: box.clientWidth / Math.max(box.clientHeight, 1)};
+}
+
+function drawPhoto(book) {
+  const {svg, outlines, aspect} = canvas("#photo", book.sheet);
+  const {width, height, books} = book.sheet;
+  const xs = book.corners.map((p) => p[0]), ys = book.corners.map((p) => p[1]);
+  let [x, y, w, h] = [Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)];
+  if (whole) [x, y, w, h] = [0, 0, width, height];
+  // Some of what is around it, to judge the outline by, in the shape of the space there is.
+  const room = whole ? 1.02 : 1.3;
+  const high = Math.max(h * room, w * room / aspect), wide = high * aspect;
+  svg.setAttribute("viewBox", [x + w / 2 - wide / 2, y + h / 2 - high / 2, wide, high].join(" "));
+  svg.setAttribute("aria-label", `The book outlined in ${book.sheet.name}`);
+  const others = books.filter((b) => b.id !== book.id);
+  outlines.replaceChildren(
+    ...others.map((b) => make("polygon", {class: "neighbour", points: points(b.corners)})),
+    make("polygon", {class: "casing", points: points(book.corners)}),
+    make("polygon", {class: "this", points: points(book.corners)}));
+}
+
+/** The spine by itself, laid level so that it can be read. Not for covers. */
+function drawLevel(book) {
+  const [a, b, c, d] = book.corners;
+  const across = (between(a, b) + between(d, c)) / 2, down = (between(a, d) + between(b, c)) / 2;
+  const long = Math.max(across, down), short = Math.min(across, down);
+  const spine = long > 1.6 * short;
+  $("#level").hidden = $("#flip").hidden = !spine;
+  if (!spine) return;
+  const {svg, turn, aspect} = canvas("#level", book.sheet);
+  const [from, to] = down > across ? [a, d] : [a, b];
+  let angle = Math.atan2(to[1] - from[1], to[0] - from[0]);
+  if (book.reading !== null && Math.cos(book.reading - angle) < -0.01) angle += Math.PI;
+  if (flipped) angle += Math.PI;
+  const x = (a[0] + b[0] + c[0] + d[0]) / 4, y = (a[1] + b[1] + c[1] + d[1]) / 4;
+  turn.setAttribute("transform", `rotate(${-angle * 180 / Math.PI} ${x} ${y})`);
+  const wide = Math.max(long * 1.04, short * 1.1 * aspect), high = wide / aspect;
+  svg.setAttribute("viewBox", [x - wide / 2, y - high / 2, wide, high].join(" "));
+  svg.setAttribute("aria-label", "The same book laid level");
+}
+
+// ------------------------------------------------------------------- the panel
+
+const byline = (book) => [book.authors.slice(0, 3).join(", "), book.year].filter(Boolean).join(", ");
+
+function catalogue(key) {
+  if (key.startsWith("hardcover:")) return "https://hardcover.app/books/" + encodeURIComponent(key.slice(10));
+  return key.startsWith("/") ? "https://openlibrary.org" + key : null;
+}
+
+function drawTally() {
+  const rows = Object.entries(KINDS).map(([name, label]) => {
+    const some = all.filter((b) => kind(b) === name && b.mark);
+    const count = (mark) => some.filter((b) => b.mark === mark).length;
+    const [right, wrong] = [count("correct"), count("wrong")];
+    const share = name !== "none" && right + wrong ? Math.round(100 * right / (right + wrong)) + "%" : "–";
+    const cells = [name === "none" ? "–" : right, wrong, count("unknown"), count("bad_outline"), share];
+    const row = document.createElement("tr"), head = document.createElement("th");
+    head.scope = "row"; head.textContent = label;
+    row.append(head, ...cells.map((c) => Object.assign(document.createElement("td"), {textContent: c})));
+    return row;
+  });
+  $("tbody").replaceChildren(...rows);
+}
+
+function draw() {
+  const list = shown(), book = now(), marked = list.filter((b) => b.mark).length;
+  $("#count span").textContent = `${marked} of ${list.length} reviewed`;
+  $("#count .quiet").textContent = book ? `No. ${list.indexOf(book) + 1}` : "";
+  $("progress").value = list.length ? marked / list.length : 0;
+  $("#undo").disabled = !done.length;
+  $("#back").disabled = book ? list[0] === book : !list.length;
+  $("#skip").disabled = !book;
+  drawTally();
+  $("#book").hidden = $("#caption").hidden = !book;
+  $("#nothing").hidden = !!book;
+  if (!book) {
+    for (const place of ["#photo", "#level"]) { $(place).replaceChildren(); delete $(place).dataset.sheet; }
+    $("#level").hidden = true;
+    const [title, more] = !all.length
+      ? ["Nothing to review yet", "Scan some photos with bookspotter -r and this folder. They appear here as they are done."]
+      : !list.length ? ["No books like that", "Choose another photo or kind of book above."]
+      : list.length < all.length ? ["All of these reviewed", "Choose another photo or kind of book above for the rest. Newly scanned books appear here by themselves."]
+      : ["All reviewed", "Newly scanned books appear here by themselves. Go back to change a verdict."];
+    $("#nothing h1").textContent = title;
+    $("#nothing p").textContent = more;
+    return;
+  }
+  drawPhoto(book);
+  drawLevel(book);
+  $("#caption .name").textContent = book.sheet.name;
+  $("#whole").setAttribute("aria-pressed", whole);
+
+  const answer = book.book, sure = Math.round(book.confidence * 100) + "%";
+  $("#status").textContent = {identified: `Identified, ${sure}`, guess: `Guess, ${sure}`, none: ""}[kind(book)];
+  $("#book h1").textContent = answer ? answer.title : "Not identified";
+  $("#by").textContent = answer ? byline(answer) : "";
+  $("#series").textContent = answer ? answer.series.slice(0, 2).join(", ") : "";
+  $("#why").textContent = book.why ? `Why: ${book.why}` : "";
+  const link = answer && catalogue(answer.key);
+  $("#link").hidden = !link;
+  if (link) $("#link a").href = link;
+  const lines = book.text.length ? book.text : ["None"];
+  $("#text").replaceChildren(...lines.map((t) => Object.assign(document.createElement("li"), {textContent: t})));
+
+  const truth = book.mark === "wrong" && book.truth
+    ? `: it is ${book.truth.title}${book.truth.authors.length ? " by " + book.truth.authors[0] : ""}` : "";
+  $("#given").hidden = !book.mark;
+  $("#given").textContent = book.mark ? `Marked ${NAMES[book.mark].toLowerCase()}${truth}` : "";
+  for (const button of document.querySelectorAll(".marks button"))
+    button.setAttribute("aria-pressed", button.dataset.mark === book.mark);
+  $("[data-mark=correct]").disabled = !answer;
+  $("[data-mark=wrong] span").textContent = answer ? "Wrong" : "Set book";
+}
+
+// ------------------------------------------------------- choosing the right book
+
+let offers = [], picked = 0, asked = 0, timer;
+
+function choosing(on) {
+  $("#choose").hidden = !on;
+  $(".marks").hidden = $("footer").hidden = on;
+  clearTimeout(timer);
+  asked++;
+  if (!on) return;
+  $("#search").value = "";
+  $("#typed").reset();
+  $("#choose details").open = false;
+  offer([], "");
+  $("#search").focus();
+  search();
+}
+
+function offer(books, heading) {
+  offers = books; picked = 0;
+  $("#offered").textContent = heading;
+  $("#offers").replaceChildren(...books.map((book, i) => {
+    const item = document.createElement("li"), more = document.createElement("small");
+    item.id = `offer${i}`;
+    item.setAttribute("role", "option");
+    more.textContent = [byline(book), book.series[0]].filter(Boolean).join(" · ");
+    item.append(book.title, more);
+    item.onclick = () => decide("wrong", book);
+    return item;
+  }));
+  pick(0);
+}
+
+function pick(i) {
+  picked = Math.max(0, Math.min(i, offers.length - 1));
+  [...$("#offers").children].forEach((item, n) => item.setAttribute("aria-selected", n === picked));
+  $("#search").setAttribute("aria-activedescendant", offers.length ? `offer${picked}` : "");
+  $("#offers").children[picked]?.scrollIntoView({block: "nearest"});
+}
+
+/** Many books have the same title: put those first whose author has the most in the same photo. */
+function shelved(found, photo) {
+  const plain = (text) => text.normalize("NFKD").replace(/[^\p{L}\p{N} ]/gu, "").toLowerCase();
+  const surname = (book) => plain(book.authors[0] ?? "").split(" ").at(-1);
+  const sure = photo.books.map(({id}) => all.find((b) => b.id === id)).map((b) =>
+    b.mark === "wrong" ? b.truth : b.mark === "correct" || !b.mark && kind(b) === "identified" ? b.book : null);
+  const near = Object.create(null);
+  for (const name of sure.filter(Boolean).map(surname)) if (name) near[name] = (near[name] ?? 0) + 1;
+  const count = (book) => near[surname(book)] ?? 0;
+  const same = Map.groupBy(found, (book) => plain(book.title));
+  for (const books of same.values()) books.sort((a, b) => count(b) - count(a));
+  return found.map((book) => same.get(plain(book.title)).shift());
+}
+
+/** Until something is typed, offer the author's other books: often it is the wrong volume. */
+async function search() {
+  const ticket = ++asked, text = $("#search").value.trim(), book = now();
+  const author = book.book?.authors[0];
+  if (!text && !author) return offer([], "");
+  try {
+    const query = text ? `q=${encodeURIComponent(text)}` : `author=${encodeURIComponent(author)}`;
+    let found = await ask(`/api/search?${query}`);
+    if (ticket !== asked) return;
+    found = found.filter((b) => !book.book || b.key !== book.book.key);
+    if (text) found = shelved(found, book.sheet);
+    offer(found, found.length ? (text ? "" : `Others by ${author}`) : text ? "No books found" : "");
+    complain();
+  } catch (e) { if (ticket === asked) complain(e.message); }
+}
+
+$("#search").oninput = () => {
+  clearTimeout(timer);
+  asked++;
+  offers = []; // Enter must not take a book from the search before
+  timer = setTimeout(search, 200);
+};
+$("#search").onkeydown = (e) => {
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); pick(picked + (e.key === "ArrowDown" ? 1 : -1)); }
+  if (e.key === "Enter" && !e.isComposing && offers[picked]) decide("wrong", offers[picked]);
+};
+$("#typed").onsubmit = (e) => {
+  e.preventDefault();
+  const {title, author} = Object.fromEntries(new FormData(e.target));
+  decide("wrong", {title: title.trim(), authors: author.trim() ? [author.trim()] : []});
+};
+$("#cancel").onclick = () => choosing(false);
+
+// ------------------------------------------------------------ buttons and keys
+
+function mark(name) {
+  const button = $(`[data-mark=${name}]`);
+  if (!now() || button.disabled) return;
+  if (name === "wrong") choosing(true); else decide(name);
+}
+for (const button of document.querySelectorAll(".marks button")) button.onclick = () => mark(button.dataset.mark);
+$("#back").onclick = () => move(-1);
+$("#skip").onclick = () => move(1);
+$("#undo").onclick = undo;
+$("#whole").onclick = () => { whole = !whole; draw(); };
+$("#flip").onclick = () => { flipped = !flipped; draw(); };
+for (const place of ["#kind", "#where"])
+  $(place).onchange = (e) => { e.target.blur(); if (!shown().includes(now())) go(pending()); else draw(); };
+
+const KEYS = {
+  c: () => mark("correct"), w: () => mark("wrong"), u: () => mark("unknown"), b: () => mark("bad_outline"),
+  z: undo, a: () => $("#whole").click(), f: () => $("#flip").click(),
+  ArrowLeft: () => move(-1), ArrowRight: () => move(1),
+};
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("#choose").hidden) return choosing(false);
+  if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || !$("#choose").hidden || e.target.matches("input, select")) return;
+  const act = KEYS[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+  if (act) { e.preventDefault(); act(); }
+});
+new ResizeObserver(() => { if (now()) { drawPhoto(now()); drawLevel(now()); } }).observe($("#stage"));
+
+async function refresh() {
+  if (!busy) {
+    try {
+      const changed = await load();
+      if (!$("#error").hidden && $("#choose").hidden) complain();
+      if (changed || !current) { if (now()) draw(); else go(pending()); }
+    } catch (e) { complain(e.message); }
+  }
+  setTimeout(refresh, 5000);
+}
+refresh();
+</script>
+</body>
+</html>

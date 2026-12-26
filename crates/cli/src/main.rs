@@ -23,6 +23,9 @@ struct Args {
     /// save images with the books outlined
     #[arg(short, long, value_name = "DIR")]
     annotate: Option<PathBuf>,
+    /// queue the books found in images and video files for checking with review_books
+    #[arg(short, long, value_name = "DIR")]
+    review: Option<PathBuf>,
     /// seconds between analysed video frames
     #[arg(long, default_value_t = 0.5, value_parser = seconds, allow_negative_numbers = true)]
     interval: f64,
@@ -78,6 +81,7 @@ fn main() -> ExitCode {
     let app = match App::new(Options {
         output: args.output,
         annotate: args.annotate,
+        review: args.review,
         interval: args.interval,
         detail: args.detail,
         no_guess: args.no_guess,
