@@ -66,7 +66,8 @@ Hardcover and say so. To turn Hardcover off, remove the line.
 | `--online` | use openlibrary.org even if there is a copy of it on this computer |
 | `-v` | also show text that matched no book |
 
-Images can be JPEG, PNG, WebP, BMP, TIFF or HEIC (iPhone photos).
+Images can be JPEG, PNG, WebP, BMP, TIFF or HEIC (iPhone photos). Folders are scanned for images and `.mov` videos
+(iPhone videos); give other videos, such as `.mp4`, by name.
 
 Press `q` in the preview window to quit. On macOS, the first webcam run asks for
 camera permission for your terminal or editor.

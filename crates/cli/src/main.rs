@@ -14,7 +14,7 @@ use clap::Parser;
 #[derive(Parser)]
 #[command(name = "bookspotter", version)]
 struct Args {
-    /// image, folder of images, video file, stream URL (rtsp/http), or camera number
+    /// image, folder of images and .mov videos, video file, stream URL (rtsp/http), or camera number
     #[arg(value_name = "SOURCE", default_value = "0")]
     sources: Vec<String>,
     /// save the books found to a .csv or .json file

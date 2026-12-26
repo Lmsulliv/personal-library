@@ -25,6 +25,8 @@ use crate::output::{Results, small_photo};
 const IMAGE_EXTS: [&str; 9] = [
     "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "heic", "heif",
 ];
+/// Videos scanned when found in a folder. One given by name can be of any kind.
+const VIDEO_EXTS: [&str; 1] = ["mov"];
 
 pub struct Options {
     pub output: Option<PathBuf>,
@@ -325,13 +327,17 @@ impl App {
     }
 }
 
+fn has_extension(path: &Path, known: &[&str]) -> bool {
+    let ext = path.extension().unwrap_or_default().to_string_lossy();
+    known.contains(&ext.to_lowercase().as_str())
+}
+
 fn is_image(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    IMAGE_EXTS.contains(&ext.as_str())
+    has_extension(path, &IMAGE_EXTS)
+}
+
+fn is_video(path: &Path) -> bool {
+    has_extension(path, &VIDEO_EXTS)
 }
 
 /// Where a camera or stream is found.
@@ -362,28 +368,39 @@ fn file_name(path: &Path) -> String {
     name.to_string_lossy().into_owned()
 }
 
-/// What a source given by the user turns out to be.
+/// What a source given by the user turns out to be. A folder is several of them.
+#[derive(Debug)]
 enum Given {
-    Photos(Vec<Photo>),
+    Photo(Photo),
     Film(PathBuf),
     Live(Source),
 }
 
-fn given(source: &str) -> Result<Given> {
+impl Given {
+    fn file(path: PathBuf) -> Given {
+        if is_image(&path) {
+            Given::Photo(Photo::file(&path))
+        } else {
+            Given::Film(path)
+        }
+    }
+}
+
+fn given(source: &str) -> Result<Vec<Given>> {
     if !source.is_empty() && source.bytes().all(|b| b.is_ascii_digit()) {
         let number = source.parse().context("no such camera")?;
-        return Ok(Given::Live(Source::Camera(number)));
+        return Ok(vec![Given::Live(Source::Camera(number))]);
     }
     if let Some((_, rest)) = source.split_once("://") {
         let place = rest.split(['?', '#']).next().unwrap_or_default();
         let path = Path::new(place.find('/').map_or("", |i| &place[i..]));
         if is_image(path) {
-            return Ok(Given::Photos(vec![Photo {
+            return Ok(vec![Given::Photo(Photo {
                 place: source.to_owned(),
                 name: file_name(path),
-            }]));
+            })]);
         }
-        return Ok(Given::Live(Source::Stream(source.to_owned())));
+        return Ok(vec![Given::Live(Source::Stream(source.to_owned()))]);
     }
     let path = match (source.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => Path::new(&home).join(rest),
@@ -393,41 +410,40 @@ fn given(source: &str) -> Result<Given> {
         let mut files: Vec<PathBuf> = std::fs::read_dir(&path)?
             .map(|f| Ok(f?.path()))
             .collect::<Result<Vec<_>>>()?;
-        files.retain(|p| is_image(p));
+        files.retain(|p| is_image(p) || is_video(p));
         files.sort();
         if files.is_empty() {
-            bail!("no images in {}", path.display());
+            bail!("no images or .mov videos in {}", path.display());
         }
-        return Ok(Given::Photos(
-            files.iter().map(|f| Photo::file(f)).collect(),
-        ));
+        return Ok(files.into_iter().map(Given::file).collect());
     }
     ensure!(path.exists(), "no such file: {source}");
-    Ok(if is_image(&path) {
-        Given::Photos(vec![Photo::file(&path)])
-    } else {
-        Given::Film(path)
-    })
+    Ok(vec![Given::file(path)])
 }
 
 /// Go through the sources in order. Photos that follow each other are done together, whether they
 /// were given one by one or as folders. Problems are reported and counted.
 pub fn run_sources(app: &Arc<App>, sources: &[String]) {
+    let all = sources.iter().flat_map(|source| match given(source) {
+        Ok(several) => several.into_iter().map(Ok).collect(),
+        Err(e) => vec![Err(e)],
+    });
     let mut photos = Vec::new();
-    for source in sources {
-        let other = match given(source) {
-            Ok(Given::Photos(more)) => {
-                photos.extend(more);
+    for one in all {
+        let done = match one {
+            Ok(Given::Photo(photo)) => {
+                photos.push(photo);
                 continue;
             }
-            other => other,
+            other => {
+                app.photos(&std::mem::take(&mut photos));
+                other.and_then(|other| match other {
+                    Given::Photo(_) => Ok(()), // dealt with above
+                    Given::Film(path) => app.video_file(&path),
+                    Given::Live(source) => Live::run(app.clone(), source),
+                })
+            }
         };
-        app.photos(&std::mem::take(&mut photos));
-        let done = other.and_then(|other| match other {
-            Given::Photos(_) => Ok(()), // dealt with above
-            Given::Film(path) => app.video_file(&path),
-            Given::Live(source) => Live::run(app.clone(), source),
-        });
         if let Err(e) = done {
             app.count_error();
             log(format!("error: {e:#}"));
@@ -454,7 +470,9 @@ mod tests {
     fn pictures_are_known_by_their_names() {
         assert!(is_image(Path::new("a/IMG_1.HEIC")) && is_image(Path::new("b.jpeg")));
         assert!(!is_image(Path::new("tour.mp4")) && !is_image(Path::new("jpg")));
+        assert!(is_video(Path::new("a/IMG_2.MOV")) && !is_video(Path::new("mov")));
     }
+
     #[test]
     fn one_is_used_while_the_next_is_made() {
         let (began, begun) = mpsc::channel();
@@ -485,25 +503,33 @@ mod tests {
     }
 
     #[test]
-    fn folders_give_their_photos_in_order() {
+    fn folders_give_their_photos_and_videos_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().to_str().unwrap();
         assert!(given(folder).is_err()); // nothing in it
-        for name in ["b.JPG", "a.heic", "notes.txt", "tour.mp4"] {
+        for name in ["c.jpg", "b.MOV", "a.heic", "notes.txt", "tour.mp4"] {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
-        let names = |source: &str| match given(source).unwrap() {
-            Given::Photos(photos) => photos.into_iter().map(|p| p.name).collect(),
-            _ => Vec::new(),
+        let kinds = |source: &str| -> Vec<String> {
+            let all = given(source).unwrap().into_iter();
+            all.map(|one| match one {
+                Given::Photo(photo) => format!("photo {}", photo.name),
+                Given::Film(path) => format!("film {}", file_name(&path)),
+                Given::Live(Source::Camera(n)) => format!("camera {n}"),
+                Given::Live(Source::Stream(address)) => format!("stream {address}"),
+            })
+            .collect()
         };
-        assert_eq!(names(folder), ["a.heic", "b.JPG"]);
-        assert_eq!(names(&format!("{folder}/b.JPG")), ["b.JPG"]);
-        assert_eq!(names("https://example.com/shelf.png?size=2"), ["shelf.png"]);
-        let film = given(&format!("{folder}/tour.mp4")).unwrap();
-        assert!(matches!(film, Given::Film(_)));
-        assert!(matches!(given("1"), Ok(Given::Live(Source::Camera(1)))));
-        let stream = given("rtsp://host/stream").unwrap();
-        assert!(matches!(stream, Given::Live(Source::Stream(_))));
+        assert_eq!(kinds(folder), ["photo a.heic", "film b.MOV", "photo c.jpg"]);
+        assert_eq!(kinds(&format!("{folder}/c.jpg")), ["photo c.jpg"]);
+        assert_eq!(kinds(&format!("{folder}/b.MOV")), ["film b.MOV"]);
+        assert_eq!(kinds(&format!("{folder}/tour.mp4")), ["film tour.mp4"]);
+        assert_eq!(
+            kinds("https://example.com/shelf.png?size=2"),
+            ["photo shelf.png"]
+        );
+        assert_eq!(kinds("1"), ["camera 1"]);
+        assert_eq!(kinds("rtsp://host/stream"), ["stream rtsp://host/stream"]);
         assert!(given("missing.jpg").is_err());
     }
 }
