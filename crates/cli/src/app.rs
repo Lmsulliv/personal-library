@@ -127,6 +127,33 @@ pub fn saved_lookups() -> Arc<SavedLookups> {
     ))
 }
 
+fn announce(name: &str, local: &LocalLibrary) {
+    let (books, date) = (local.books() as f64 / 1e6, local.date());
+    log(format!(
+        "Using the copy of {name} on this computer: {books:.1} million books, from {date}."
+    ));
+}
+
+/// Hardcover: the copy on this computer if there is one, unless told to go online. None if there
+/// is no token for that.
+fn hardcover(saved: Arc<SavedLookups>, online: bool) -> Option<Hardcover> {
+    let token = std::env::var("HARDCOVER_TOKEN").unwrap_or_default();
+    let folder = files::cache_dir().join(LocalLibrary::HARDCOVER_FOLDER);
+    let local = (!online).then(|| LocalLibrary::open_as("Hardcover", &folder));
+    let local = local.flatten();
+    match &local {
+        Some(local) => announce("Hardcover", local),
+        None if token.trim().is_empty() => {
+            log(
+                "Using Open Library only; set HARDCOVER_TOKEN to try Hardcover for books it lacks (see README).",
+            );
+            return None;
+        }
+        None => {}
+    }
+    Some(Hardcover::new(&token, Some(saved)).with_local(local))
+}
+
 /// Open Library: the copy on this computer if there is one, unless told to go online.
 pub fn open_library(saved: Arc<SavedLookups>, online: bool) -> OpenLibrary {
     let email = contact_email(std::env::var("OPENLIBRARY_EMAIL").ok());
@@ -136,10 +163,7 @@ pub fn open_library(saved: Arc<SavedLookups>, online: bool) -> OpenLibrary {
         LocalLibrary::open(&files::cache_dir().join(LocalLibrary::FOLDER))
     };
     if let Some(local) = &local {
-        let (books, date) = (local.books() as f64 / 1e6, local.date());
-        log(format!(
-            "Using the copy of Open Library on this computer: {books:.1} million books, from {date}."
-        ));
+        announce("Open Library", local);
     }
     OpenLibrary::new(Some(saved), &email, Some(Arc::new(Covers))).with_local(local)
 }
@@ -151,23 +175,13 @@ impl App {
         let cache = files::cache_dir();
         let saved = saved_lookups();
         let library = Arc::new(open_library(saved.clone(), options.online));
-        let token = std::env::var("HARDCOVER_TOKEN")
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        if token.is_empty() {
-            log(
-                "Using Open Library only; set HARDCOVER_TOKEN to try Hardcover for books it lacks (see README).",
-            );
-        }
+        let backup = hardcover(saved, options.online).map(|h| Arc::new(h) as Arc<dyn Catalogue>);
         let memory =
             (!options.no_memory).then(|| Arc::new(Memory::open(cache.join("library.json"))));
         let count = memory.as_ref().map_or(0, |m| m.books().len());
         if count > 0 {
             log(format!("Remembering {count} book(s) from earlier scans."));
         }
-        let backup = (!token.is_empty())
-            .then(|| Arc::new(Hardcover::new(&token, Some(saved))) as Arc<dyn Catalogue>);
         let second_look =
             SecondLook::new(library.clone(), !options.no_guess, memory.clone(), backup);
         let results = Results::new(options.output.clone(), memory);

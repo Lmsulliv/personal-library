@@ -46,6 +46,19 @@ This needs a free account and an API token:
 Keep the token out of this folder and don't share it. When it expires, scans carry on without
 Hardcover and say so. To turn Hardcover off, remove the line.
 
+### Hardcover on this computer (optional)
+
+Hardcover allows one lookup a second, which is most of the wait once Open Library is on this computer.
+A copy of its catalogue has no such limit:
+
+    target/release/index_hardcover
+
+Hardcover has no files to download, so this asks for all its books, 1000 at a time, with your token. That is
+about 3200 requests of the 5000 it allows a day, and takes about an hour. It can be stopped, and carries on when run
+again. The index goes in `~/.cache/bookspotter/hardcover`, and the downloaded pages are deleted afterwards (`--keep`
+keeps them). Run it again to update: it then downloads everything anew. The copy is used instead of the website, and
+without a token; use `--online` to ask the website, or delete the folder to go back to that for good.
+
 ## Use
 
     target/release/bookspotter                        # default webcam
@@ -64,7 +77,7 @@ Hardcover and say so. To turn Hardcover off, remove the line.
 | `--interval N` | seconds between analysed video frames (default 0.5) |
 | `--no-memory` | don't use or add to the books remembered from earlier scans |
 | `--no-window` | live video without a preview window |
-| `--online` | use openlibrary.org even if there is a copy of it on this computer |
+| `--online` | use openlibrary.org and hardcover.app even if there are copies of them on this computer |
 | `-v` | also show text that matched no book |
 
 Images can be JPEG, PNG, WebP, BMP, TIFF or HEIC (iPhone photos). Folders are scanned for images and `.mov` videos
@@ -145,7 +158,7 @@ nothing was found), so scanning the same shelf again is much faster. It is safe 
 
 Images stay on your computer. The text read from them is sent to Open Library, unless there is a
 copy of it on this computer, and cover pictures are downloaded from it. With Hardcover set up, text from books that
-Open Library couldn't match is sent there too.
+Open Library couldn't match is sent there too, unless there is a copy of it on this computer.
 
 ## Limits
 
@@ -153,7 +166,7 @@ Open Library couldn't match is sent there too.
 - Use original photos. Dragging from Apple Photos can give a reduced copy; use File > Export >
   Export Unmodified Original. Crowded photos under 1600 pixels on the long side get a warning.
 - New lookups are limited to about one a second on each site (three on Open Library with an email), so a crowded shelf
-  can take a few minutes the first time. A copy of Open Library on this computer has no such limit.
+  can take a few minutes the first time. Copies of them on this computer have no such limit.
   With several photos, each one's lookups are made while the next is read, which hides most of the wait.
 - Guesses are often wrong. If neighbours have nothing useful in common, no guess is made.
 - Books missing from Open Library (and Hardcover, if set up) are not identified; `-v` shows their text.
@@ -239,8 +252,8 @@ the general one finds 466 with 45. The least scores a find needs (`TRAINED_CUTS`
 | `crates/core` | text matching, and which text and boxes belong to one book; no images or network |
 | `crates/ocr` | reads text: a port of the parts of [RapidOCR](https://github.com/RapidAI/RapidOCR) that are needed |
 | `crates/vision` | finds books, fits outlines, reads barcodes and picture files |
-| `crates/lookup` | Open Library (online, or a copy made from its monthly files), Hardcover, memory, and guessing from neighbours |
-| `crates/cli` | the `bookspotter`, `review_books`, `index_books` and `score_outlines` programs, and live video |
+| `crates/lookup` | Open Library and Hardcover (online, or copies on this computer), memory, and guessing from neighbours |
+| `crates/cli` | the `bookspotter`, `review_books`, `index_books`, `index_hardcover` and `score_outlines` programs, and live video |
 | `crates/crops`, `training` | tuning the detector |
 
 Tests: `cargo test`, and `cargo test --release --manifest-path training/Cargo.toml --target-dir target/training`

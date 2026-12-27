@@ -4,6 +4,7 @@ pub mod catalogue;
 mod closest;
 pub mod dump;
 mod gap;
+pub mod hardcover_copy;
 pub mod local;
 pub mod memory;
 mod row;

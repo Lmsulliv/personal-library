@@ -41,7 +41,7 @@ struct Args {
     /// don't open a preview window for live video
     #[arg(long)]
     no_window: bool,
-    /// look books up on openlibrary.org even if there is a copy on this computer
+    /// look books up on openlibrary.org and hardcover.app even if there are copies on this computer
     #[arg(long)]
     online: bool,
     /// also show text that matched no book

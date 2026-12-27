@@ -3,6 +3,7 @@
 mod asking;
 mod backup;
 mod guessing;
+mod hardcover_copy;
 mod identifying;
 mod local;
 mod network;

@@ -1,6 +1,6 @@
-//! `LocalLibrary`: Open Library's catalogue on this computer, searched without the network.
+//! `LocalLibrary`: a catalogue on this computer, searched without the network.
 //!
-//! `dump` makes it from Open Library's monthly files. It understands the searches this program
+//! `dump` makes it from Open Library's monthly files, and `hardcover_copy` from Hardcover. It understands the searches this program
 //! makes, not all that openlibrary.org does, and answers in the same form.
 
 use std::collections::HashMap;
@@ -200,6 +200,8 @@ type Weighed = Vec<(String, Score)>;
 pub struct LocalLibrary {
     reader: IndexReader,
     fields: Fields,
+    /// Whose catalogue it is, for messages.
+    name: &'static str,
     date: String,
     /// Words in titles and authors that aren't rare, and how many books have them. Listed when
     /// first needed.
@@ -249,16 +251,23 @@ impl Spelling {
 impl LocalLibrary {
     /// Its folder in the cache folder.
     pub const FOLDER: &str = "openlibrary";
+    /// The same for the copy of Hardcover.
+    pub const HARDCOVER_FOLDER: &str = "hardcover";
 
     /// None if there isn't one. One that cannot be used is reported and passed over.
     pub fn open(folder: &Path) -> Option<LocalLibrary> {
+        LocalLibrary::open_as("Open Library", folder)
+    }
+
+    /// The same for another catalogue than Open Library's.
+    pub fn open_as(name: &'static str, folder: &Path) -> Option<LocalLibrary> {
         if !folder.exists() {
             return None;
         }
         match LocalLibrary::try_open(folder) {
-            Ok(library) => Some(library),
+            Ok(library) => Some(LocalLibrary { name, ..library }),
             Err(e) => {
-                log(format!("Not using the local copy of Open Library: {e:#}"));
+                log(format!("Not using the local copy of {name}: {e:#}"));
                 None
             }
         }
@@ -280,6 +289,7 @@ impl LocalLibrary {
         Ok(LocalLibrary {
             reader,
             fields,
+            name: "Open Library",
             date: note["dump"].as_str().unwrap_or_default().into(),
             vocabulary: OnceLock::new(),
             spellings: Mutex::default(),
@@ -293,6 +303,10 @@ impl LocalLibrary {
         json!({"version": VERSION, "dump": date}).to_string()
     }
 
+    fn failed(&self, error: &anyhow::Error) -> LookupFailed {
+        LookupFailed(format!("local copy of {}: {error:#}", self.name))
+    }
+
     /// The day the catalogue was copied, e.g. 2026-11-30.
     pub fn date(&self) -> &str {
         &self.date
@@ -303,8 +317,7 @@ impl LocalLibrary {
     }
 
     pub fn search(&self, params: Params) -> Result<Vec<Value>, LookupFailed> {
-        self.find(params)
-            .map_err(|e| LookupFailed(format!("local copy of Open Library: {e:#}")))
+        self.find(params).map_err(|e| self.failed(&e))
     }
 
     /// Whether a word is a common one in titles and authors, and so not just misread letters.
@@ -458,13 +471,12 @@ impl LocalLibrary {
                 200,
             )
         };
-        search().map_err(|e| LookupFailed(format!("local copy of Open Library: {e:#}")))
+        search().map_err(|e| self.failed(&e))
     }
 
     /// See `Catalogue::typed`.
     pub(crate) fn typed(&self, text: &str) -> Result<Vec<Value>, LookupFailed> {
-        self.candidates(text)
-            .map_err(|e| LookupFailed(format!("local copy of Open Library: {e:#}")))
+        self.candidates(text).map_err(|e| self.failed(&e))
     }
 
     fn candidates(&self, text: &str) -> Result<Vec<Value>> {

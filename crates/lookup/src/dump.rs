@@ -449,6 +449,39 @@ pub fn build(folder: &Path, target: &Path) -> Result<Summary> {
     let (editions, unreadable_editions) = editions?;
     let series = series.map_err(|_| anyhow!("a thread failed"))??;
 
+    let (books, left_out) = (AtomicU64::new(0), AtomicU64::new(0));
+    let mut unreadable = unreadable_authors + unreadable_editions;
+    write_index(target, &dump.date, |writer, fields| {
+        unreadable += dump.each("works", |_, key, json| {
+            let work: Work = serde_json::from_slice(json)?;
+            let key = String::from_utf8_lossy(key);
+            let Some(doc) = entry(&key, &work, &names, &series, &editions, fields) else {
+                left_out.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            };
+            writer.add_document(doc)?;
+            let n = books.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_multiple_of(5_000_000) {
+                log(format!("  {} million books", n / 1_000_000));
+            }
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    Ok(Summary {
+        books: books.into_inner(),
+        left_out: left_out.into_inner(),
+        unreadable,
+    })
+}
+
+/// Make an index in `target` of the books that `fill` adds, replacing any that is there only once
+/// the new one is complete. `date` is the day the catalogue was copied.
+pub(crate) fn write_index(
+    target: &Path,
+    date: &str,
+    fill: impl FnOnce(&IndexWriter, &Fields) -> Result<()>,
+) -> Result<()> {
     log("Writing the index...");
     let beside = |ending: &str| {
         let mut name = target.file_name().unwrap_or_default().to_owned();
@@ -466,23 +499,9 @@ pub fn build(folder: &Path, target: &Path) -> Result<Summary> {
     let index = Index::create_in_dir(&new, schema)?;
     index.tokenizers().register(Words::NAME, Words);
     let mut writer: IndexWriter = index.writer_with_num_threads(WRITERS, BUFFER)?;
-    let (books, left_out) = (AtomicU64::new(0), AtomicU64::new(0));
-    let unreadable = dump.each("works", |_, key, json| {
-        let work: Work = serde_json::from_slice(json)?;
-        let key = String::from_utf8_lossy(key);
-        let Some(doc) = entry(&key, &work, &names, &series, &editions, &fields) else {
-            left_out.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        };
-        writer.add_document(doc)?;
-        let n = books.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_multiple_of(5_000_000) {
-            log(format!("  {} million books", n / 1_000_000));
-        }
-        Ok(())
-    })?;
+    fill(&writer, &fields)?;
     let mut commit = writer.prepare_commit()?;
-    commit.set_payload(&LocalLibrary::note(&dump.date));
+    commit.set_payload(&LocalLibrary::note(date));
     commit.commit()?;
     writer.wait_merging_threads()?;
     drop(index);
@@ -494,9 +513,5 @@ pub fn build(folder: &Path, target: &Path) -> Result<Summary> {
     if old.exists() {
         fs::remove_dir_all(&old)?;
     }
-    Ok(Summary {
-        books: books.into_inner(),
-        left_out: left_out.into_inner(),
-        unreadable: unreadable + unreadable_authors + unreadable_editions,
-    })
+    Ok(())
 }

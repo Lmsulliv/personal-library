@@ -21,7 +21,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::web::{Clock, Http, Reply, Request, SystemClock, Transport};
-use crate::{CoverColours, LocalLibrary};
+use crate::{CoverColours, LocalLibrary, closest};
 
 /// Subjects that say nothing about a book.
 const VAGUE_SUBJECTS: [&str; 11] = [
@@ -819,11 +819,20 @@ impl Catalogue for OpenLibrary {
     }
 }
 
-/// A second catalogue, for `identify` only. Its answers are put in Open Library's
+/// A token by itself, as it may be given with the word that goes before it in requests.
+pub(crate) fn bearer(token: &str) -> String {
+    static BEARER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^bearer\s+").expect("pattern is valid"));
+    BEARER.replace(token.trim(), "").into_owned()
+}
+
+/// A second catalogue, for books that the first lacks. Its answers are put in Open Library's
 /// form, so both are matched equally strictly. Series are left out: their keys mean
 /// nothing to Open Library, which is what the rest of the program asks about them.
 pub struct Hardcover {
     desk: Desk,
+    /// Asked instead of the website.
+    local: Option<LocalLibrary>,
     /// Kept to take it out of messages.
     token: String,
 }
@@ -832,19 +841,30 @@ impl Hardcover {
     /// What its book keys start with.
     pub const KEY: &str = "hardcover:";
     /// Allows 60 requests a minute, 5000 a day.
-    const URL: &str = "https://api.hardcover.app/v1/graphql";
+    pub(crate) const URL: &str = "https://api.hardcover.app/v1/graphql";
+    /// Books with the right words to choose the closest from, in a copy on this computer. The most
+    /// popular come first, so with fewer the book with just the right title may not be among them.
+    const PLENTY: &str = "1000";
     /// Also sets its saved lookups apart.
     const FIELDS: &str = "hardcover: slug,title,author_names,release_year,isbns";
     const QUERY: &str = r#"query ($q: String!) { search(query: $q, query_type: "Book", per_page: 10) { results } }"#;
 
     pub fn new(token: &str, saved: Option<Arc<SavedLookups>>) -> Hardcover {
-        static BEARER: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)^bearer\s+").expect("pattern is valid"));
-        let token = BEARER.replace(token.trim(), "").into_owned();
+        let token = bearer(token);
         let mut desk = Desk::new(saved, Self::FIELDS, "");
         desk.headers
             .push(("Authorization", format!("Bearer {token}")));
-        Hardcover { desk, token }
+        Hardcover {
+            desk,
+            local: None,
+            token,
+        }
+    }
+
+    /// Look books up in a copy on this computer, if there is one. No token is needed then.
+    pub fn with_local(mut self, local: Option<LocalLibrary>) -> Hardcover {
+        self.local = local;
+        self
     }
 
     /// The same over another network and clock, for tests.
@@ -916,6 +936,33 @@ impl Hardcover {
 
 impl Catalogue for Hardcover {
     fn get(&self, params: Params) -> Result<Docs, LookupFailed> {
+        if let Some(local) = &self.local {
+            let mut docs = match params {
+                [q @ ("q", text)] => {
+                    // The website sees through joined and misread words, so do that here too. What
+                    // is found is matched just as strictly.
+                    let mut docs = local.search(&[*q, ("limit", Self::PLENTY)])?;
+                    if docs.is_empty() {
+                        docs = local.typed(text)?;
+                    }
+                    closest(text, docs)
+                }
+                _ => local.search(params)?,
+            };
+            // Among equals the first counts, so the closest go first. The number of editions is
+            // left out, as on the website, as it would count for more.
+            for doc in docs.iter_mut().filter_map(Value::as_object_mut) {
+                doc.remove("edition_count");
+            }
+            // Some titles were entered as an author by mistake, once each. They would rule out
+            // the books that are really called that.
+            if let [("author", _)] = params
+                && docs.len() == 1
+            {
+                docs.clear();
+            }
+            return Ok(Arc::new(docs));
+        }
         self.desk.get(params, || self.ask(params))
     }
 
