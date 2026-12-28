@@ -109,7 +109,8 @@ camera permission for your terminal or editor.
    words are on both sides, as with volumes of a series, or a dark groove between them runs the length of the spine.
    Each book is then read once more by itself.
 3. Open Library is searched, and a result counts only if its title and author
-   (or a long, distinctive title) match the text. ISBN barcodes are looked up directly.
+   (or a long, distinctive title) match the text. Without the author, a title with a number doesn't match a book that
+   only shows other numbers. ISBN barcodes are looked up directly.
    Praise and advertising are left out first: "#1 New York Times bestseller", "Winner of the Pulitzer Prize", "Now a
    major motion picture", and the other books in "By the author of ...". They are often on several lines, so lines that
    stand together in letters of about one size are read as one. A title in larger letters, such as "New York", is kept.
@@ -122,7 +123,8 @@ camera permission for your terminal or editor.
    (`RHYTHMOWAR / BRANDON SANDERSO`) are compared with the words of the whole catalogue, and a book counts only if
    its title and author fit as a whole, or a long title by itself fits nearly exactly, and no other book fits
    better. Subtitles may be missing, and letters that look alike count as nearer. These show
-   `some letters were misread` as the reason. A copy of Hardcover on this computer is searched in the same way.
+   `some letters were misread` as the reason. If that goes by one line that is at most half of the text, and the
+   author isn't on the book, it is a guess. A copy of Hardcover on this computer is searched in the same way.
 5. Images are also read in enlarged, overlapping tiles, so a crowded shelf yields many books. Books
    are looked for at four scales (five in photos of about 3900 pixels or more), and an outline is kept only if enough of the views that could see
    that book agree on it. Outlines round several books, or part of one, are dropped. Faint finds
@@ -137,12 +139,14 @@ camera permission for your terminal or editor.
    Some series, manga above all, show only their name and a small number on the spine. With a copy of either
    catalogue on this computer, such a name is looked up as a series, and the number picks the volume: `7`, `VII`,
    `SEVEN` or `Vol. 7`. If the number can't be read, the guess is the series, with `volume not legible` as the
-   reason. Another book that just has the same name gives way, unless its author is on the spine.
+   reason. Another book that just has the same name gives way, unless its author is on the spine, or it has many editions
+   and fewer than three spines show the name.
 7. Unrecognised books get a guess, from the strongest evidence available:
    - one word repeated on several spines, which is usually a series name
    - a series name (or its author) plus a volume number on the spine, in digits, Roman numerals or words
    - partly legible text that fits a book by the same author, in the same series, or on a
      similar subject to its neighbours
+   - the author and the start of a title (`SANDERSON / MIST`), beside other books by that author
    - its place on the shelf: the volume missing from a run (#1, #2, ?, #4), or the next one in it. The
      longer the run, the surer. What can be read on the spine then only has to resemble that title,
      and one odd word doesn't rule it out, but several do

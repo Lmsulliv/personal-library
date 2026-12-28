@@ -242,7 +242,7 @@ impl SecondLook {
             }
         };
         if backup.quick() {
-            together(open.len(), look, take);
+            together(open.len(), backup.at_once(), look, take);
         } else {
             let _ = (0..open.len()).all(|i| take(i, look(i)));
         }
@@ -285,7 +285,7 @@ impl SecondLook {
             .iter()
             .map(|(i, name, _)| (name, &found[*i].0))
             .collect();
-        let sets = all(wanted.len(), |n| {
+        let sets = all(wanted.len(), self.library.at_once(), |n| {
             self.series(&catalogues, &wanted[n], texts[&wanted[n]])
         })?;
         let sets: HashMap<String, Vec<Arc<Set>>> = wanted.into_iter().zip(sets).collect();
@@ -379,6 +379,11 @@ impl SecondLook {
             if number.is_none() && beside < 2 && !author && !(whole && (rest || backup)) {
                 continue;
             }
+            // "Pride and Prejudice" is no volume of the comics called that. But several spines that all show just one
+            // name are a series, however well known a book of that name is.
+            if number.is_none() && beside < 3 && !author && self.well_known(name, all, region)? {
+                continue;
+            }
             let shown = &set.name;
             let guess = match number {
                 Some(n) => {
@@ -422,6 +427,26 @@ impl SecondLook {
             *book = Some(guess).filter(|b| self.guessing || !b.is_guess());
         }
         Ok(())
+    }
+
+    /// Whether what a spine shows is just the title of a book with many editions.
+    fn well_known(&self, name: &str, all: &str, region: &Region) -> Result<bool> {
+        const MANY: f64 = 10.0; // novels and fan books that share a name with a manga have about 3
+        let lines = without_blurbs(region);
+        let largest = lines.iter().map(|l| l.text.as_str());
+        let largest = largest.filter(|t| numbered::telling(t) == name).take(1);
+        let whole = line_words(&lines).join(" ");
+        for q in distinct(largest.map(String::from).chain([whole])) {
+            let docs = self.library.get(&[("q", &q)])?;
+            let just_that = |d: &serde_json::Value| {
+                let title = numbered::telling(title(d).unwrap_or_default());
+                editions(d) >= MANY && (title == name || title == all)
+            };
+            if docs.iter().any(just_that) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The numbered series that a spine may show the name of, likeliest first.
@@ -607,7 +632,10 @@ impl SecondLook {
         let maybe: Vec<Vec<(usize, Region)>> =
             found.iter().map(|(r, b)| parts(r, b.as_ref())).collect();
         let every: Vec<&Region> = maybe.iter().flatten().map(|(_, part)| part).collect();
-        let mut matches = all(every.len(), |i| self.library.identify(every[i], 2))?.into_iter();
+        let mut matches = all(every.len(), self.library.at_once(), |i| {
+            self.library.identify(every[i], 2)
+        })?
+        .into_iter();
         let mut out = Vec::new();
         for ((region, book), some) in found.iter().zip(&maybe) {
             let mut taken = HashSet::new();
@@ -721,7 +749,9 @@ impl SecondLook {
                 open.push((i, region.child(region.bbox, lines), parted));
             }
         }
-        let answers = all(open.len(), |n| self.library.identify(&open[n].1, 3))?;
+        let answers = all(open.len(), self.library.at_once(), |n| {
+            self.library.identify(&open[n].1, 3)
+        })?;
         for ((i, region, parted), book) in open.iter().zip(answers) {
             if let Some(book) = book.filter(|b| explains(b, region, parted)) {
                 found[*i].1 = Some(book);
@@ -740,16 +770,31 @@ impl SecondLook {
             (book.is_none() && region.isbn.is_none()).then(|| (i, without_blurbs(region)))
         };
         let open: Vec<(usize, Vec<Line>)> = found.iter().enumerate().filter_map(open).collect();
-        let answers = all(open.len(), |n| {
+        let answers = all(open.len(), self.library.at_once(), |n| {
             let lines = &open[n].1;
             let mut book = self.misread(&*self.library, lines, false)?;
             // Two books may have been taken for one. The one that is read best counts.
             if book.is_none() && lines.len() > 1 {
+                let mut best: Option<(&Line, Book)> = None;
                 for line in lines.iter().filter(|l| letters_on(l) >= 14) {
                     let one = self.misread(&*self.library, std::slice::from_ref(line), false)?;
-                    let known = book.as_ref().map_or(0.0, |b| b.confidence);
-                    book = one.filter(|b| b.confidence > known).or(book);
+                    let known = best.as_ref().map_or(0.0, |(_, b)| b.confidence);
+                    let better = one.filter(|b| b.confidence > known);
+                    best = better.map(|b| (line, b)).or(best);
                 }
+                // A title that leaves out most of what is on the book may be part of another.
+                let all: usize = lines.iter().map(letters_on).sum();
+                book = best.map(|(line, b)| {
+                    if 2 * letters_on(line) > all || by_author(&b, lines) {
+                        return b;
+                    }
+                    Book {
+                        confidence: b.confidence.min(0.6),
+                        reason: b.basis,
+                        basis: String::new(),
+                        ..b
+                    }
+                });
             }
             Ok(book)
         })?;
@@ -988,7 +1033,7 @@ impl SecondLook {
                 searches.push((i, format!("title:({})", distinct(solid).join(" OR "))));
             }
         }
-        let answers = all(searches.len(), |n| {
+        let answers = all(searches.len(), self.library.at_once(), |n| {
             self.library.get(&[("q", &searches[n].1), ("limit", "100")])
         })?;
         let answers: HashMap<usize, _> = searches.iter().map(|(i, _)| *i).zip(answers).collect();
@@ -1303,6 +1348,9 @@ impl SecondLook {
                     gap.back(b);
                 }
                 if book.is_none() {
+                    *book = self.cut_off(region, &sure, &taken)?;
+                }
+                if book.is_none() {
                     let lines = without_blurbs(region);
                     let mut alike = self.misread(&*self.library, &lines, true)?;
                     if alike.is_none()
@@ -1562,6 +1610,63 @@ impl SecondLook {
                 reason: format!("spine shows volume {number} of {name}{place}"),
                 ..b
             }));
+        }
+        Ok(None)
+    }
+
+    /// A book that shows its author and just the start of its title, if there are others by that
+    /// author here: "SANDERSON / MIST" is "Mistborn".
+    fn cut_off(
+        &self,
+        region: &Region,
+        sure: &[(Region, Book)],
+        taken: &HashSet<String>,
+    ) -> Result<Option<Book>> {
+        let seen = line_words(&without_blurbs(region));
+        let around = by_distance(region, sure).into_iter();
+        let around = around.filter(|(_, b)| own_text(b));
+        for author in distinct(around.filter_map(|(_, b)| b.authors.first().cloned())) {
+            let name = words(&author);
+            let Some(surname) = name.last().filter(|n| length(n) >= 4) else {
+                continue;
+            };
+            let least = if length(surname) >= 8 { 75.0 } else { 85.0 };
+            if !seen.iter().any(|w| fuzz::ratio(w, surname) >= least) {
+                continue;
+            }
+            // There has to be one other word, and no more.
+            let of_name = |w: &String| name.iter().any(|n| fuzz::ratio(w, n) >= 60.0);
+            let rest = seen
+                .iter()
+                .filter(|w| length(w) >= 3 && !is_stopword(w) && !of_name(w));
+            let rest: Vec<&String> = rest.collect();
+            let [start] = rest[..] else { continue };
+            let letters = length(start);
+            if letters < 4 || !is_alpha(start) {
+                continue;
+            }
+            let fit = |b: &Book| {
+                let first = words(&b.title).into_iter().find(|w| !is_stopword(w));
+                let longer = first.filter(|w| length(w) > letters);
+                longer.map_or(0.0, |w| {
+                    fuzz::ratio(&w.chars().take(letters).collect::<String>(), start)
+                })
+            };
+            let docs = self.library.get(&[("author", &author), ("limit", "100")])?;
+            let fitting = counted(&docs)
+                .map(|(b, editions)| (fit(&b), editions, b))
+                .filter(|(fit, _, b)| *fit >= 75.0 && !taken.contains(&b.key));
+            let best = first_max(fitting, |(fit, editions, _)| fit + (1.0 + editions).ln());
+            if let Some((_, _, book)) = best {
+                return Ok(Some(Book {
+                    confidence: 0.5,
+                    isbn: None,
+                    reason: format!(
+                        "partly matches the text; {author} is on it, and \"{start}\" is like the start of the title"
+                    ),
+                    ..book
+                }));
+            }
         }
         Ok(None)
     }
@@ -1928,7 +2033,11 @@ fn fits_text(book: &Book, lines: &[Line]) -> f64 {
 
 /// Whether the author of a book can be read on it.
 fn signed(book: &Book, region: &Region) -> bool {
-    let fit = resemblance(&book.title, &book.authors, 0.0, &without_blurbs(region));
+    by_author(book, &without_blurbs(region))
+}
+
+fn by_author(book: &Book, lines: &[Line]) -> bool {
+    let fit = resemblance(&book.title, &book.authors, 0.0, lines);
     fit.is_some_and(|r| r.author)
 }
 

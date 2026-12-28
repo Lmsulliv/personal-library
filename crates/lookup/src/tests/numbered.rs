@@ -283,3 +283,28 @@ fn one_common_word_is_no_series() {
     let vague = |b: &Book| b.reason.contains("the name of a series");
     assert!(!books.iter().flatten().any(vague));
 }
+
+#[test]
+fn a_well_known_book_is_no_volume_of_a_series_with_its_name() {
+    let volumes = (1..=5).map(|n| doc(&format!("Pride & Prejudice, Vol. {n}"), "Nancy Butler"));
+    let docs = |editions| {
+        let mut novel = doc("Pride and Prejudice", "Jane Austen");
+        novel["edition_count"] = json!(editions);
+        volumes.clone().chain([novel]).collect::<Vec<_>>()
+    };
+    let look = |editions, spines: usize| {
+        let library = Arc::new(Copy(docs(editions)));
+        let spine = |i| {
+            let text = line("PRIDE AND PREJUDICE", 50.0 * i as f64, 10.0, 30.0, 150.0);
+            (region(vec![text]), None)
+        };
+        second_look(library, (0..spines).map(spine).collect())
+    };
+    let vague = |b: &Option<Book>| {
+        let vague = |b: &Book| b.reason.contains("volume not legible");
+        b.as_ref().is_some_and(vague)
+    };
+    assert!(!look(90, 2).iter().any(vague));
+    assert!(look(2, 2).iter().all(vague));
+    assert!(look(90, 3).iter().all(vague)); // so many are a series after all
+}

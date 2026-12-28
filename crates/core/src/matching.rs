@@ -216,6 +216,16 @@ fn author_evidence(name: &[String], title_words: &[String], lines: &[Line]) -> E
     verdict
 }
 
+/// Whether a title has a number, and the book only others: "Learn French in 3 Weeks" is not
+/// "LEARN FRENCH IN 12 WEEKS".
+fn other_number(title_words: &[String], seen: &[String]) -> bool {
+    let is_number = |w: &&String| w.chars().all(|c| digit(c).is_some());
+    let mut numbers = title_words.iter().filter(is_number).peekable();
+    numbers.peek().is_some()
+        && seen.iter().any(|w| is_number(&w))
+        && !numbers.any(|n| seen.contains(n))
+}
+
 /// 0..1 confidence that `lines` came from this book; 0 means rejected.
 pub fn score_match(title: &str, authors: &[String], lines: &[Line]) -> f64 {
     let seen = line_words(lines);
@@ -230,6 +240,9 @@ pub fn score_match(title: &str, authors: &[String], lines: &[Line]) -> f64 {
         .map(|a| author_evidence(&words(a), &title_words, lines))
         .collect();
     let author_hit = verdicts.contains(&Evidence::Author);
+    if !author_hit && other_number(&title_words, &seen) {
+        return 0.0;
+    }
     if !author_hit && verdicts.contains(&Evidence::Namesake) {
         return 0.0; // same surname, different person
     }
@@ -330,7 +343,10 @@ fn resembles(
     const NAME: f64 = 64.0; // for a long one: two unrelated names seldom reach 55
     let seen = line_words(lines);
     let mut title_words = words(title);
-    if title_words.len() > 1 && is_stopword(&title_words[0]) {
+    // One word by itself is compared whole, so there it has to stay if it was run together with that:
+    // "THERECRUIT".
+    let stuck = title_words.len() == 2 && seen.contains(&title_words.concat());
+    if title_words.len() > 1 && is_stopword(&title_words[0]) && !stuck {
         title_words.remove(0); // often in small letters, or left out
     }
     let wanted = title_words.concat();
@@ -670,6 +686,31 @@ mod tests {
     fn short_title_needs_author() {
         let lines = [line("what is it about", 0.0, 0.0, 300.0, 40.0)];
         assert_eq!(score_match("It", &by("Stephen King"), &lines), 0.0);
+    }
+
+    #[test]
+    fn title_with_another_number_is_another_book() {
+        let score = |title: &str, text: &str| {
+            let lines = [line(text, 0.0, 0.0, 400.0, 30.0)];
+            score_match(title, &by("Ronaldo Joseph"), &lines)
+        };
+        assert_eq!(
+            score("Learn French in 3 Weeks", "LEARN FRENCH IN 12 WEEKS"),
+            0.0
+        );
+        assert!(score("Learn French in 12 Weeks", "LEARN FRENCH IN 12 WEEKS") > 0.6);
+        assert!(score("Learn French in 3 Weeks", "LEARN FRENCH IN WEEKS") > 0.6); // not read
+    }
+
+    #[test]
+    fn small_word_may_be_run_together_with_the_only_other() {
+        let fit = |title: &str| {
+            let lines = [line("THERECRUIT", 0.0, 0.0, 400.0, 30.0)];
+            resemblance(title, &by("Robert Muchamore"), 0.0, &lines)
+        };
+        let recruit = fit("The Recruit").unwrap();
+        assert!(recruit.likely && !recruit.sure);
+        assert!(fit("The Recluse").is_none_or(|r| !r.likely));
     }
 
     #[test]

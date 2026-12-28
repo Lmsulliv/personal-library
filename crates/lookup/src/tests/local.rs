@@ -191,6 +191,21 @@ fn every_kind_of_search_is_understood() {
 }
 
 #[test]
+fn asking_again_gives_the_same_answer() {
+    let (_folder, library) = library();
+    let misread = ["athenna", "riordan"].map(String::from);
+    let ask = || {
+        let dune = library.search(&[("q", "dune")]).unwrap();
+        let one = library.search(&[("q", "dune"), ("limit", "1")]).unwrap();
+        assert_eq!((dune.len(), one.len()), (2, 1));
+        (dune, one, library.misread(&misread).unwrap())
+    };
+    let first = ask();
+    assert!(!first.2.is_empty());
+    assert_eq!(ask(), first);
+}
+
+#[test]
 fn isbns_of_all_editions_are_known() {
     let (_folder, library) = library();
     for isbn in ["9780441172719", "9791032305690"] {

@@ -167,7 +167,7 @@ fn requests_from_all_threads_are_spaced_out() {
     });
     let started = Instant::now();
     let library = OpenLibrary::new(None, "", None).over(web, Arc::new(FastClock(started)));
-    together(6, |i| library.get(&[("q", &i.to_string())]), |_, _| true);
+    together(6, 3, |i| library.get(&[("q", &i.to_string())]), |_, _| true);
     let mut times = times.lock().unwrap().clone();
     times.sort();
     assert_eq!(times.len(), 6);
@@ -189,7 +189,7 @@ fn three_at_once_answered_in_order() {
         busy.fetch_sub(1, Ordering::SeqCst);
         i
     };
-    together(7, lookup, |i, answer| {
+    together(7, 3, lookup, |i, answer| {
         answers.push((i, answer));
         true
     });
@@ -204,7 +204,7 @@ fn nothing_more_is_begun_after_stopping() {
         begun.fetch_add(1, Ordering::SeqCst);
         sleep(Duration::from_millis(10));
     };
-    together(50, lookup, |i, ()| i < 2);
+    together(50, 3, lookup, |i, ()| i < 2);
     assert!(begun.into_inner() < 12);
 }
 
@@ -220,6 +220,7 @@ fn same_question_is_sent_and_counted_once() {
     let queries = ["a", "a", "a", "b"];
     together(
         4,
+        3,
         |i| library.get(&[("q", queries[i])]).unwrap(),
         |_, _| true,
     );

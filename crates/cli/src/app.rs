@@ -176,6 +176,9 @@ impl App {
         let saved = saved_lookups();
         let library = Arc::new(open_library(saved.clone(), options.online));
         let backup = hardcover(saved, options.online).map(|h| Arc::new(h) as Arc<dyn Catalogue>);
+        // Goes on while the first picture is read.
+        let catalogues = [Some(library.clone() as Arc<dyn Catalogue>), backup.clone()];
+        thread::spawn(move || catalogues.iter().flatten().for_each(|c| c.prepare()));
         let memory =
             (!options.no_memory).then(|| Arc::new(Memory::open(cache.join("library.json"))));
         let count = memory.as_ref().map_or(0, |m| m.books().len());

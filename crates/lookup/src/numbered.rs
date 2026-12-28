@@ -182,15 +182,17 @@ pub(crate) fn sets(docs: &[Value]) -> Vec<Set> {
         .collect()
 }
 
+/// The words of a text that say something, without spaces between them.
+pub(crate) fn telling(text: &str) -> String {
+    let words = words(text).into_iter();
+    words
+        .filter(|w| length(w) > 2 && is_alpha(w) && !is_stopword(w))
+        .collect()
+}
+
 /// What on a spine may be the name of a series, without spaces, small words and numbers: its most
 /// prominent line, and all of its text.
 pub(crate) fn names(region: &Region) -> Option<(String, String)> {
-    let telling = |text: &str| -> String {
-        let words = words(text).into_iter();
-        words
-            .filter(|w| length(w) > 2 && is_alpha(w) && !is_stopword(w))
-            .collect()
-    };
     let mut lines = without_blurbs(&region.lines);
     lines.retain(|l| number(&l.text).is_none());
     let largest = lines.iter().max_by(|a, b| {

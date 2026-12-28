@@ -96,3 +96,77 @@ fn an_entry_without_an_author_is_never_sure() {
     let book = choose(&books, &["CITY FARMHOUSE STYLF"]);
     assert!(book.is_none_or(|b| b.is_guess()));
 }
+
+#[test]
+fn a_title_that_is_little_of_what_is_there_is_not_sure() {
+    let books = [("The American People", "Gary Nash", 9)];
+    let lines = [
+        "AMERICAM PEOPLE",
+        "IN DEPRESSION AND",
+        "WAR, 1929-1945",
+        "OXFORD",
+    ];
+    assert!(choose(&books, &lines).unwrap().is_guess());
+    let book = choose(&books, &["AMERICAM PEOPLE", "OXFORD"]).unwrap();
+    assert!(!book.is_guess(), "{book:?}");
+}
+
+#[test]
+fn of_several_lines_the_one_read_best_counts() {
+    let books = [
+        ("Leading by Meaning", "Ann Other", 1),
+        ("Nurturing Resilience", "Kathy Kain", 3),
+    ];
+    let lines = ["LENDING BY MEANIMG", "NURTURING RESILIEMCE", "TERDELL KRIN"];
+    let book = choose(&books, &lines).unwrap();
+    assert!(
+        book.title == "Nurturing Resilience" && book.is_guess(),
+        "{book:?}"
+    );
+}
+
+/// The book that a spine is taken for beside one of Brandon Sanderson's.
+fn beside_sanderson(texts: &[&str]) -> Option<Book> {
+    let docs = ["Mistborn", "Skyward", "Mistakes"].map(|t| doc(t, "Brandon Sanderson"));
+    let mut docs = docs.to_vec();
+    docs[0]["edition_count"] = json!(30);
+    docs.push(doc("Mistress", "James Patterson"));
+    let lines = texts.iter().enumerate();
+    let lines = lines.map(|(i, t)| line(t, 60.0 + 20.0 * i as f64, 0.0, 15.0, 200.0));
+    let known = Book {
+        key: "/works/Elantris".into(),
+        title: "Elantris".into(),
+        authors: vec!["Brandon Sanderson".into()],
+        confidence: 0.9,
+        ..Book::default()
+    };
+    let title = line("ELANTRIS", 0.0, 0.0, 30.0, 200.0);
+    let found = [
+        (region(vec![title]), Some(known)),
+        (region(lines.collect()), None),
+    ];
+    struct Authors(Vec<Value>);
+    impl Catalogue for Authors {
+        fn get(&self, params: Params) -> Result<Docs, LookupFailed> {
+            let author = param(params, "author").unwrap_or_default();
+            Ok(Arc::new(by_author(&self.0, author)))
+        }
+    }
+    let mut look = SecondLook::new(Arc::new(Authors(docs)), true, None, None);
+    look.look(&found, true, None).unwrap().swap_remove(1).1
+}
+
+#[test]
+fn the_start_of_a_title_will_do_beside_its_author() {
+    let book = beside_sanderson(&["BRANDOD SAODERSON", "MIST"]).unwrap();
+    assert!(book.title == "Mistborn" && book.is_guess(), "{book:?}");
+    // Not without the author, if it could be any of several words, or if none begins like it.
+    for texts in [
+        &["MIST"][..],
+        &["SANDERSON", "MIST", "FALLEN"],
+        &["SANDERSON", "WARB"],
+    ] {
+        let book = beside_sanderson(texts);
+        assert!(book.is_none_or(|b| b.title != "Mistborn"), "{texts:?}");
+    }
+}

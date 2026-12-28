@@ -4,8 +4,9 @@
 //! makes, not all that openlibrary.org does, and answers in the same form.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::Path;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use bookspotter_core::log;
@@ -27,7 +28,7 @@ use tantivy::{
 };
 
 use crate::LookupFailed;
-use crate::catalogue::Params;
+use crate::catalogue::{Params, locked};
 use crate::closest::{UNFINISHED, apart, other_ending, slips};
 use crate::several::{Ways, several};
 use crate::vocabulary::Vocabulary;
@@ -66,6 +67,9 @@ const TELLING: usize = 3;
 const HELPERS: usize = 4;
 /// Typed words that are kept in mind.
 const MOST_KNOWN: usize = 2000;
+/// Searches of which the results are kept in mind, and entries.
+const MOST_SEARCHES: usize = 5000;
+const MOST_ENTRIES: usize = 60_000;
 /// The most words of a search that are used.
 const MOST_TYPED: usize = 12;
 
@@ -198,6 +202,33 @@ pub(crate) fn isbn_from_core(core: u64) -> String {
     format!("{isbn}{}", (10 - sum % 10) % 10)
 }
 
+/// What was found before, by what was asked. It is all dropped once there is too much.
+struct Before<K, V> {
+    known: Mutex<HashMap<K, V>>,
+    most: usize,
+}
+
+impl<K: Hash + Eq, V: Clone> Before<K, V> {
+    fn new(most: usize) -> Before<K, V> {
+        Before {
+            known: Mutex::default(),
+            most,
+        }
+    }
+
+    fn get(&self, asked: &K) -> Option<V> {
+        locked(&self.known).get(asked).cloned()
+    }
+
+    fn put(&self, asked: K, found: V) {
+        let mut known = locked(&self.known);
+        if known.len() >= self.most {
+            known.clear();
+        }
+        known.insert(asked, found);
+    }
+}
+
 /// Words, and what each counts for in a search.
 type Weighed = Vec<(String, Score)>;
 
@@ -217,6 +248,12 @@ pub struct LocalLibrary {
     /// What `near` found before, as each letter typed searches for all the words again.
     near: Mutex<HashMap<(String, bool), Weighed>>,
     helpers: OnceLock<Executor>,
+    /// Where the books that searches found are. Several spines, and several steps for one spine, make
+    /// the same searches.
+    places: Before<String, Arc<[DocAddress]>>,
+    /// Entries as they are in the index, where they are packed many together, so that getting one out
+    /// takes longer than anything else here. The same well-known books come up in search after search.
+    entries: Before<DocAddress, Arc<[u8]>>,
 }
 
 impl LocalLibrary {
@@ -267,6 +304,8 @@ impl LocalLibrary {
             spellings: Mutex::default(),
             near: Mutex::default(),
             helpers: OnceLock::new(),
+            places: Before::new(MOST_SEARCHES),
+            entries: Before::new(MOST_ENTRIES),
         })
     }
 
@@ -354,6 +393,11 @@ impl LocalLibrary {
         Some(parts)
     }
 
+    /// List the words now, which takes seconds, rather than when the first misread word comes.
+    pub(crate) fn prepare(&self) {
+        let _ = self.vocabulary(); // if this fails, so will the search that needs it, and say so
+    }
+
     fn vocabulary(&self) -> Result<&Vocabulary> {
         // Lookups come a few at a time, so without this each would start to list them.
         let _listing = self.listing.lock().unwrap_or_else(|e| e.into_inner());
@@ -433,7 +477,7 @@ impl LocalLibrary {
 
     /// See `Catalogue::misread`.
     pub(crate) fn misread(&self, words: &[String]) -> Result<Vec<Value>, LookupFailed> {
-        let search = || -> Result<Vec<Value>> {
+        let search = || -> Result<Arc<[DocAddress]>> {
             let fields = [self.fields.title, self.fields.author];
             let mut wanted: Vec<Ways> = Vec::new();
             for word in words {
@@ -459,9 +503,10 @@ impl LocalLibrary {
             let mut places: Vec<DocAddress> = places.collect();
             places.sort();
             places.dedup();
-            self.answers(&searcher, places)
+            Ok(places.into())
         };
-        search().map_err(|e| self.failed(&e))
+        self.remembered(format!("misread {words:?}"), search)
+            .map_err(|e| self.failed(&e))
     }
 
     /// See `Catalogue::typed`.
@@ -543,7 +588,24 @@ impl LocalLibrary {
         places.extend(famous.into_iter().chain(others).map(|(_, place)| place));
         places.sort();
         places.dedup();
-        self.answers(&searcher, places)
+        self.answers(&searcher, &places)
+    }
+
+    /// The books that a search finds, without searching again if that was done before.
+    fn remembered(
+        &self,
+        asked: String,
+        search: impl FnOnce() -> Result<Arc<[DocAddress]>>,
+    ) -> Result<Vec<Value>> {
+        let places = match self.places.get(&asked) {
+            Some(places) => places,
+            None => {
+                let places = search()?;
+                self.places.put(asked, places.clone());
+                places
+            }
+        };
+        self.answers(&self.reader.searcher(), &places)
     }
 
     /// Threads that share the work of one search for something typed.
@@ -653,31 +715,31 @@ impl LocalLibrary {
         if wanted.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        self.best(&BooleanQuery::intersection(wanted), limit)
+        self.remembered(format!("{params:?}"), || {
+            self.best(&BooleanQuery::intersection(wanted), limit)
+        })
     }
 
-    /// The answers that fit a query best, with books that have many editions first among equals.
-    fn best(&self, query: &dyn Query, limit: usize) -> Result<Vec<Value>> {
+    /// The books that fit a query best, with those that have many editions first among equals.
+    fn best(&self, query: &dyn Query, limit: usize) -> Result<Arc<[DocAddress]>> {
         let searcher = self.reader.searcher();
         let best = searcher.search(query, &popular(limit, POPULARITY))?;
-        self.answers(&searcher, best.into_iter().map(|(_, place)| place))
+        Ok(best.into_iter().map(|(_, place)| place).collect())
     }
 
-    fn answers(
-        &self,
-        searcher: &Searcher,
-        places: impl IntoIterator<Item = DocAddress>,
-    ) -> Result<Vec<Value>> {
-        let mut answers = Vec::new();
-        for place in places {
+    fn answers(&self, searcher: &Searcher, places: &[DocAddress]) -> Result<Vec<Value>> {
+        let entry = |&place: &DocAddress| -> Result<Value> {
+            if let Some(entry) = self.entries.get(&place) {
+                return Ok(serde_json::from_slice(&entry)?);
+            }
             let doc: TantivyDocument = searcher.doc(place)?;
-            let answer = doc.get_first(self.fields.answer);
-            let answer = answer.and_then(|v| tantivy::schema::Value::as_bytes(&v));
-            answers.push(serde_json::from_slice(
-                answer.context("an entry is empty")?,
-            )?);
-        }
-        Ok(answers)
+            let entry = doc.get_first(self.fields.answer);
+            let entry = entry.and_then(|v| tantivy::schema::Value::as_bytes(&v));
+            let entry = entry.context("an entry is empty")?;
+            self.entries.put(place, entry.into());
+            Ok(serde_json::from_slice(entry)?)
+        };
+        places.iter().map(entry).collect()
     }
 
     /// The parts of a search such as `athen* subject:(greece OR myth)`; all must hold.

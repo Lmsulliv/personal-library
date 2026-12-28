@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 use std::io::{Read, Write as _};
+use std::num::NonZero;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
@@ -39,7 +40,7 @@ const VAGUE_SUBJECTS: [&str; 11] = [
     "open library staff picks",
 ];
 
-/// Lookups under way together; replies take longer than the gaps between requests.
+/// Lookups under way together on a website; replies take longer than the gaps between requests.
 const AT_ONCE: usize = 3;
 
 /// The catalogue could not be reached (as opposed to: found nothing).
@@ -74,6 +75,19 @@ pub trait Catalogue: Send + Sync {
     /// Whether it answers at once, so that there is no need to save questions.
     fn quick(&self) -> bool {
         false
+    }
+
+    /// Get ready for searching, if that takes long. Lookups wait for it if they come sooner.
+    fn prepare(&self) {}
+
+    /// How many lookups to have under way together. Those in a copy on this computer keep a
+    /// processor busy rather than wait.
+    fn at_once(&self) -> usize {
+        if self.quick() {
+            thread::available_parallelism().map_or(AT_ONCE, NonZero::get)
+        } else {
+            AT_ONCE
+        }
     }
 
     /// Colours of a cover picture; None if there isn't one to be had.
@@ -178,7 +192,7 @@ pub trait Catalogue: Send + Sync {
     /// each answer as soon as it and all those before it are in.
     fn identify_each(&self, regions: &[(&Region, usize)], each: &mut dyn FnMut(usize, Identified)) {
         let identify = |i: usize| self.identify(regions[i].0, regions[i].1);
-        together(regions.len(), identify, |i, answer| {
+        together(regions.len(), self.at_once(), identify, |i, answer| {
             each(i, answer);
             true
         });
@@ -216,17 +230,18 @@ pub(crate) fn is_author<C: Catalogue + ?Sized>(
     Ok(works.len() >= 5 || works.iter().any(known))
 }
 
-/// Make `count` lookups a few at a time and hand over the results in order, until
+/// Make `count` lookups, `at_once` at a time, and hand over the results in order, until
 /// `each` returns false. Lookups not yet begun are then dropped.
 pub(crate) fn together<T: Send>(
     count: usize,
+    at_once: usize,
     lookup: impl Fn(usize) -> T + Sync,
     mut each: impl FnMut(usize, T) -> bool,
 ) {
     let next = AtomicUsize::new(0);
     let (sender, results) = mpsc::channel();
     thread::scope(|scope| {
-        for _ in 0..count.min(AT_ONCE) {
+        for _ in 0..count.min(at_once) {
             let sender = sender.clone();
             scope.spawn(|| {
                 let sender = sender; // moved in, so that `results` ends with the last thread
@@ -256,10 +271,11 @@ pub(crate) fn together<T: Send>(
 /// Like `together`, but stops at the first failure.
 pub(crate) fn all<T: Send>(
     count: usize,
+    at_once: usize,
     lookup: impl Fn(usize) -> Result<T, LookupFailed> + Sync,
 ) -> Result<Vec<T>, LookupFailed> {
     let (mut found, mut failed) = (Vec::with_capacity(count), None);
-    together(count, lookup, |_, result| match result {
+    together(count, at_once, lookup, |_, result| match result {
         Ok(result) => {
             found.push(result);
             true
@@ -814,6 +830,12 @@ impl Catalogue for OpenLibrary {
         self.local.is_some()
     }
 
+    fn prepare(&self) {
+        if let Some(local) = &self.local {
+            local.prepare();
+        }
+    }
+
     /// Stays at none with a copy on this computer, where there is no need to save effort.
     fn requests(&self) -> u64 {
         self.desk.requests.load(Ordering::Relaxed)
@@ -1004,6 +1026,12 @@ impl Catalogue for Hardcover {
 
     fn quick(&self) -> bool {
         self.local.is_some()
+    }
+
+    fn prepare(&self) {
+        if let Some(local) = &self.local {
+            local.prepare();
+        }
     }
 
     fn misread(&self, words: &[String]) -> Result<Vec<Value>, LookupFailed> {
