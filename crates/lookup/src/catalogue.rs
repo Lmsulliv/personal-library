@@ -9,8 +9,9 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use bookspotter_core::blurbs::without_blurbs;
 use bookspotter_core::matching::{
-    digit, is_blurb, is_stopword, line_words, score_match, shown_title, valid_isbn, words,
+    digit, is_stopword, line_words, score_match, shown_title, valid_isbn, words,
 };
 use bookspotter_core::{Book, Line, Look, Region, Series, Tint, log, round_to};
 use flate2::Compression;
@@ -119,12 +120,7 @@ pub trait Catalogue: Send + Sync {
                 ..book(doc, 1.0)
             }));
         }
-        let lines: Vec<Line> = region
-            .lines
-            .iter()
-            .filter(|l| !is_blurb(&l.text))
-            .cloned()
-            .collect();
+        let lines = without_blurbs(&region.lines);
         let text = line_words(&lines);
         if text
             .iter()

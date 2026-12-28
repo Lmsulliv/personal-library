@@ -105,6 +105,9 @@ camera permission for your terminal or editor.
    fuller one.
 3. Open Library is searched, and a result counts only if its title and author
    (or a long, distinctive title) match the text. ISBN barcodes are looked up directly.
+   Praise and advertising are left out first: "#1 New York Times bestseller", "Winner of the Pulitzer Prize", "Now a
+   major motion picture", and the other books in "By the author of ...". They are often on several lines, so lines that
+   stand together in letters of about one size are read as one. A title in larger letters, such as "New York", is kept.
 
 4. Books vouch for each other. One-word titles are too common to trust alone, but several
    that fit one author or series confirm each other, and that author's other books are then

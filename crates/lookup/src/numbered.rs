@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-use bookspotter_core::matching::{bare, is_alpha, is_blurb, is_stopword, main_title, words};
+use bookspotter_core::blurbs::without_blurbs;
+use bookspotter_core::matching::{bare, is_alpha, is_stopword, main_title, words};
 use bookspotter_core::types::Series;
 use bookspotter_core::{Book, Region, fuzz};
 use regex::Regex;
@@ -82,8 +83,8 @@ pub(crate) fn number(text: &str) -> Option<i64> {
 
 /// Every number on a spine that may be that of the volume.
 pub(crate) fn numbers(region: &Region) -> BTreeSet<i64> {
-    let lines = region.lines.iter().map(|l| l.text.as_str());
-    let lines: Vec<&str> = lines.filter(|text| !is_blurb(text)).collect();
+    let lines = without_blurbs(&region.lines);
+    let lines: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
     let marks = region.marks.iter().map(String::as_str);
     let within = lines.iter().flat_map(|text| words(text));
     let within: BTreeSet<i64> = within.filter_map(|w| digits(&w)).collect();
@@ -190,8 +191,8 @@ pub(crate) fn names(region: &Region) -> Option<(String, String)> {
             .filter(|w| length(w) > 2 && is_alpha(w) && !is_stopword(w))
             .collect()
     };
-    let lines = region.lines.iter().filter(|l| !is_blurb(&l.text));
-    let lines: Vec<_> = lines.filter(|l| number(&l.text).is_none()).collect();
+    let mut lines = without_blurbs(&region.lines);
+    lines.retain(|l| number(&l.text).is_none());
     let largest = lines.iter().max_by(|a, b| {
         let weight = |l: &bookspotter_core::Line| l.size * length(&telling(&l.text)) as f64;
         weight(a).total_cmp(&weight(b))

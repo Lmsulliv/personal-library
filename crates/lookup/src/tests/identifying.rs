@@ -46,6 +46,48 @@ fn blurb_is_not_a_title() {
 }
 
 #[test]
+fn blurb_on_several_lines_is_not_a_title() {
+    let docs = || {
+        vec![
+            doc("Pulitzer Prize", "L. B. Strawn"),
+            doc("The New York Times Book Review", "The New York Times"),
+            doc("The Goldfinch", "Donna Tartt"),
+        ]
+    };
+    for blurb in [
+        ["WINNER OF THE", "PULITZER PRIZE"],
+        ["NEW YORK", "TIMES BOOK REVIEW"],
+    ] {
+        assert_eq!(identified(docs(), &blurb), None);
+        let cover = [&blurb[..], &["THE GOLDFINCH", "DONNA TARTT"]].concat();
+        assert_eq!(identified(docs(), &cover).unwrap(), "The Goldfinch");
+    }
+}
+
+#[test]
+fn authors_other_book_in_a_blurb_is_not_this_one() {
+    let docs = vec![
+        doc("The Hunger Games", "Suzanne Collins"),
+        doc("Mockingjay", "Suzanne Collins"),
+    ];
+    let cover = ["BY THE AUTHOR OF", "THE HUNGER GAMES", "SUZANNE COLLINS"];
+    assert_eq!(identified(docs, &cover), None); // its own title could not be read
+}
+
+#[test]
+fn titles_with_words_of_blurbs_are_found() {
+    for (title, author) in [
+        ("The Breadwinner", "Deborah Ellis"),
+        ("Seaward", "Susan Cooper"),
+        ("The Winner", "David Baldacci"),
+        ("New York", "Edward Rutherfurd"),
+    ] {
+        let docs = vec![doc(title, author)];
+        assert_eq!(identified(docs, &[title, author]).unwrap(), title);
+    }
+}
+
+#[test]
 fn entries_with_missing_or_odd_fields_do_no_harm() {
     let odd = json!({"key": 5, "title": "Emma", "author_name": ["Jane Austen", null], "isbn": null,
                      "subject": "novel", "series_key": ["S", null], "series_name": ["Set", null],

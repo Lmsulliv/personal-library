@@ -6,11 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use bookspotter_core::blurbs;
 use bookspotter_core::fuzz;
 use bookspotter_core::grouping::{bounds, overlap, shared};
 use bookspotter_core::matching::{
-    Resemblance, bare, coverage, digit, identity, is_alpha, is_blurb, is_stopword, likeness,
-    line_words, main_title, resemblance, shown_title, words,
+    Resemblance, bare, coverage, digit, identity, is_alpha, is_stopword, likeness, line_words,
+    main_title, resemblance, shown_title, words,
 };
 use bookspotter_core::{Book, Found, Line, Rect, Region, alike, log, round_to};
 use indexmap::IndexMap;
@@ -289,7 +290,7 @@ impl SecondLook {
         })?;
         let sets: HashMap<String, Vec<Arc<Set>>> = wanted.into_iter().zip(sets).collect();
         let by = |set: &Set, region: &Region| {
-            let seen = line_words(&region.lines);
+            let seen = line_words(&without_blurbs(region));
             set.authors().iter().any(|a| {
                 let surname = words(a).pop().filter(|name| length(name) >= 4);
                 surname.is_some_and(|name| coverage(&[name], &seen) == 1.0)
@@ -547,7 +548,7 @@ impl SecondLook {
                 let Some(least) = volumes.keys().min() else {
                     break;
                 };
-                if !line_words(&region.lines).iter().any(resembles) {
+                if !line_words(&without_blurbs(region)).iter().any(resembles) {
                     continue;
                 }
                 let with: Vec<(usize, Rect)> = members
@@ -612,7 +613,7 @@ impl SecondLook {
             let mut taken = HashSet::new();
             let mut parts = Vec::new();
             for ((line, part), found) in some.iter().zip(matches.by_ref().take(some.len())) {
-                // Blurbs can equal some obscure title, so demand an author.
+                // A single line can equal some obscure title, so demand an author.
                 if let Some(found) = found
                     && found.confidence >= 0.8
                     && book.as_ref().is_none_or(|b| b.key != found.key)
@@ -1286,7 +1287,7 @@ impl SecondLook {
             let apart = !sure
                 .iter()
                 .any(|(r, _)| shared(region.straight(), r.straight()) > 0.3);
-            if legible(&region.lines) {
+            if legible(&without_blurbs(region)) {
                 // An author's series may stand on several shelves, so first those on this one.
                 let (level, other): (Vec<_>, Vec<_>) = by_distance(region, &sure)
                     .into_iter()
@@ -1490,7 +1491,7 @@ impl SecondLook {
         taken: &HashSet<String>,
     ) -> Result<Option<Book>> {
         let near = level.iter().map(|(_, b)| *b).chain(other.iter().copied());
-        let seen = line_words(&region.lines);
+        let seen = line_words(&without_blurbs(region));
         let mut numbers = numbered::numbers(region).into_iter();
         let (Some(number), None) = (numbers.next(), numbers.next()) else {
             return Ok(None);
@@ -1512,7 +1513,7 @@ impl SecondLook {
         }
         if series.is_empty() {
             // nothing nearby to go on; the spine may name its own series
-            for line in &region.lines {
+            for line in &without_blurbs(region) {
                 let ws: Vec<String> = words(&line.text)
                     .into_iter()
                     .filter(|w| !is_number(w, usize::MAX))
@@ -1756,7 +1757,7 @@ impl SecondLook {
         }
         beside.sort_by(|x, y| y.2.total_cmp(&x.2));
 
-        let seen = line_words(&region.lines);
+        let seen = line_words(&without_blurbs(region));
         let numbers: HashSet<&String> = seen.iter().filter(|w| is_number(w, 2)).collect();
         for &(side, step, similar) in &beside {
             let near = &side[0].1;
@@ -1927,7 +1928,7 @@ fn fits_text(book: &Book, lines: &[Line]) -> f64 {
 
 /// Whether the author of a book can be read on it.
 fn signed(book: &Book, region: &Region) -> bool {
-    let fit = resemblance(&book.title, &book.authors, 0.0, &region.lines);
+    let fit = resemblance(&book.title, &book.authors, 0.0, &without_blurbs(region));
     fit.is_some_and(|r| r.author)
 }
 
@@ -2043,12 +2044,7 @@ fn volume_unknown(book: &Book, key: &str) -> bool {
 }
 
 fn without_blurbs(region: &Region) -> Vec<Line> {
-    region
-        .lines
-        .iter()
-        .filter(|l| !is_blurb(&l.text))
-        .cloned()
-        .collect()
+    blurbs::without_blurbs(&region.lines)
 }
 
 /// Whether a book accounts for words that were taken apart, and not for just a few of them:
@@ -2108,13 +2104,10 @@ fn parts(region: &Region, book: Option<&Book>) -> Vec<(usize, Region)> {
                 .as_ref()
                 .is_some_and(|known| coverage(&ws, known) > 0.4)
     };
-    let lines = region
-        .lines
-        .iter()
-        .take(8)
-        .enumerate()
-        .filter(|(_, l)| apart(l));
+    let blurbs = blurbs::blurbs(&region.lines);
+    let lines = region.lines.iter().take(8).enumerate();
     lines
+        .filter(|(i, l)| !blurbs[*i] && apart(l))
         .map(|(i, l)| (i, region.child(l.bbox, vec![l.clone()])))
         .collect()
 }
@@ -2126,7 +2119,7 @@ fn fit(book: &Book, region: &Region) -> f64 {
         .chain(book.series.iter().map(|s| &s.name))
         .cloned()
         .collect();
-    likeness(&book.title, &names, &region.lines)
+    likeness(&book.title, &names, &without_blurbs(region))
 }
 
 /// What this book could have in common with others.
@@ -2281,7 +2274,7 @@ fn link(book: &Book, near: &[&Book]) -> (f64, String) {
 
 /// Whether the text is just a neighbour's series or author name.
 fn only_series(region: &Region, near: &[&Book]) -> bool {
-    let seen = line_words(&region.lines);
+    let seen = line_words(&without_blurbs(region));
     near.iter()
         .any(|n| !n.series.is_empty() && coverage(&seen, &names_on(n)) >= 0.75)
 }

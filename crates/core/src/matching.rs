@@ -72,29 +72,6 @@ pub fn digit(c: char) -> Option<u32> {
     Some(before.count() as u32 % 10)
 }
 
-/// `BLURB.search(text)`: a cover blurb, which can equal the title of some unrelated book.
-pub fn is_blurb(text: &str) -> bool {
-    // Python takes the Turkish i's for an i when ignoring case.
-    static BLURB: LazyLock<Regex> = LazyLock::new(|| {
-        let phrases = "motion picture|best.?sell|new york times|anniversary|now a major|award|winner|\
-                       soon to be|netflix|million copies|introduction by|foreword by|special edition";
-        regex(&format!("(?i){}", phrases.replace('i', "[iİı]")))
-    });
-    BLURB.is_match(text) || {
-        // Banners are in small letters, which are often misread: "NED YORK TINES BESTBELLER".
-        let run = words(text).concat();
-        [
-            "newyorktimes",
-            "bestseller",
-            "motionpicture",
-            "millioncopies",
-            "barnesnoble",
-        ]
-        .iter()
-        .any(|b| run.chars().count() >= b.len() && fuzz::partial_ratio(b, &run) >= 80.0)
-    }
-}
-
 /// A title without its subtitle, which spines often leave out: what goes before the first colon,
 /// bracket, or dash between spaces. None if there is none.
 pub fn main_title(title: &str) -> Option<&str> {
@@ -678,20 +655,6 @@ mod tests {
         let michael = ["MICHAEL VEYRICHARD"];
         assert!(!sure("Mary and Richard", "Michael Burn", &michael));
         assert!(fit("Logic", "Jc Beall", &["LOGICOMIX"]).is_none_or(|r| !r.likely));
-    }
-
-    #[test]
-    fn misread_banners_are_blurbs() {
-        for text in [
-            "NED YORK TINES BESTBELLER",
-            "A Major Motion Picture",
-            "Barnes & Noble",
-        ] {
-            assert!(is_blurb(text), "{text}");
-        }
-        for text in ["NEW YORK", "The Best of Everything", "Song of Achilles"] {
-            assert!(!is_blurb(text), "{text}");
-        }
     }
 
     #[test]

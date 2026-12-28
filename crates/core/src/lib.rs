@@ -1,5 +1,6 @@
 //! What bookspotter knows about books and text, with no image or network code.
 
+pub mod blurbs;
 pub mod fuzz;
 pub mod grouping;
 pub mod marks;

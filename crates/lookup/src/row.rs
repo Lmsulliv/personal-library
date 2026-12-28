@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
+use bookspotter_core::blurbs::without_blurbs;
 use bookspotter_core::grouping::overlap;
 use bookspotter_core::matching::{STOPWORDS, is_alpha, line_words, words};
 use bookspotter_core::{Book, Found, Rect, Tint, fuzz, round_to, sum_floats};
@@ -290,7 +291,7 @@ fn read_titles(
     let mut text = vec![vec![0.0; numbers.len()]; row.len()];
     let mut seen = HashMap::new();
     for (x, &i) in row.iter().enumerate() {
-        let mut read = line_words(&out[i].0.lines);
+        let mut read = line_words(&without_blurbs(&out[i].0.lines));
         if let Some(scene) = scene {
             let (bbox, lean) = full[x];
             read.extend(scene.zoom(bbox, lean).iter().flat_map(|t| words(t)));
