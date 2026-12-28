@@ -36,7 +36,7 @@ const BOOKS: &str = r#"query ($after: Int!, $limit: Int!) {
   books(limit: $limit, order_by: {id: asc}, where: {id: {_gt: $after}, book_status_id: {_eq: 1}}) {
     id slug title subtitle release_year editions_count alternative_titles
     contributions(order_by: {id: asc}) { author { name } }
-    book_series { series { name } }
+    book_series { position series { id name } }
     editions(order_by: {users_count: desc},
              where: {_or: [{isbn_13: {_is_null: false}}, {isbn_10: {_is_null: false}}]}) { isbn_13 isbn_10 }
   }
@@ -252,7 +252,14 @@ struct Contribution {
 
 #[derive(Deserialize)]
 struct Part {
-    series: Option<Named>,
+    position: Option<f64>,
+    series: Option<Group>,
+}
+
+#[derive(Deserialize)]
+struct Group {
+    id: Option<u64>,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -266,8 +273,8 @@ struct Edition {
     isbn_10: Option<String>,
 }
 
-/// The entry for one book, with its answer in the form that `Hardcover` gives. Series can be
-/// searched for but aren't in the answer, for the reason given there.
+/// The entry for one book, with its answer in the form that `Hardcover` gives. That passes the series
+/// on only if asked for one, for the reason given there.
 fn entry(book: &Entry, fields: &Fields) -> Option<TantivyDocument> {
     let filled = |text: &Option<String>| {
         let text = text.as_deref().map(str::trim).filter(|t| !t.is_empty());
@@ -292,10 +299,17 @@ fn entry(book: &Entry, fields: &Fields) -> Option<TantivyDocument> {
             authors.push(name);
         }
     }
+    let (mut keys, mut names, mut positions) = (Vec::new(), Vec::new(), Vec::new());
     for part in &book.book_series {
-        if let Some(name) = part.series.as_ref().and_then(|s| filled(&s.name)) {
-            doc.add_text(fields.series_name, name);
-        }
+        let Some(series) = &part.series else { continue };
+        let Some(name) = filled(&series.name) else {
+            continue;
+        };
+        doc.add_text(fields.series_name, &name);
+        keys.push(format!("{}{}", Hardcover::SERIES, series.id.unwrap_or(0)));
+        names.push(name);
+        // 3 for 3.0, but 1.5 as it is
+        positions.push(part.position.map_or(String::new(), |n| n.to_string()));
     }
     let codes = book.editions.iter().flat_map(|e| [&e.isbn_13, &e.isbn_10]);
     let mut cores: Vec<u64> = Vec::new();
@@ -312,7 +326,8 @@ fn entry(book: &Entry, fields: &Fields) -> Option<TantivyDocument> {
         .collect();
     let answer = json!({"key": format!("{}{slug}", Hardcover::KEY), "title": title,
                         "author_name": authors, "first_publish_year": book.release_year,
-                        "isbn": isbn, "edition_count": count});
+                        "isbn": isbn, "edition_count": count, "series_key": keys,
+                        "series_name": names, "series_position": positions});
     doc.add_bytes(fields.answer, &serde_json::to_vec(&answer).ok()?);
     Some(doc)
 }

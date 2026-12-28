@@ -59,6 +59,10 @@ again. The index goes in `~/.cache/bookspotter/hardcover`, and the downloaded pa
 keeps them). Run it again to update: it then downloads everything anew. The copy is used instead of the website, and
 without a token; use `--online` to ask the website, or delete the folder to go back to that for good.
 
+Copies made before 27 December 2026 lack the volume numbers of series. They still work, but only find volumes that
+have their number in the title, as manga do. Series such as Fablehaven, whose volumes have titles of their own, need
+a new copy.
+
 ## Use
 
     target/release/bookspotter                        # default webcam
@@ -122,9 +126,13 @@ camera permission for your terminal or editor.
    move to the nearest clear edge, and spines lean as their lettering does.
 6. Books still not found are looked up on Hardcover, if set up, and matched just as strictly. These
    show `why: found on Hardcover`, and link to it in the `hardcover` column of saved files.
+   Some series, manga above all, show only their name and a small number on the spine. With a copy of either
+   catalogue on this computer, such a name is looked up as a series, and the number picks the volume: `7`, `VII`,
+   `SEVEN` or `Vol. 7`. If the number can't be read, the guess is the series, with `volume not legible` as the
+   reason. Another book that just has the same name gives way, unless its author is on the spine.
 7. Unrecognised books get a guess, from the strongest evidence available:
    - one word repeated on several spines, which is usually a series name
-   - a series name (or its author) plus a volume number on the spine
+   - a series name (or its author) plus a volume number on the spine, in digits, Roman numerals or words
    - partly legible text that fits a book by the same author, in the same series, or on a
      similar subject to its neighbours
    - its place on the shelf: the volume missing from a run (#1, #2, ?, #4), or the next one in it. The

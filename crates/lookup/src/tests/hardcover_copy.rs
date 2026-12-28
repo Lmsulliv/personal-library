@@ -36,7 +36,7 @@ fn catalogue() -> Vec<Value> {
             4,
             "Utility of Fences",
             "Ridgley Minos",
-            json!({"book_series": [{"series": {"name": "Garden Walls"}}], "subtitle": "A History",
+            json!({"book_series": [{"position": 2.0, "series": {"id": 7, "name": "Garden Walls"}}], "subtitle": "A History",
                    "alternative_titles": ["Hedgerows"], "release_year": null}),
         ),
         entry(7, "Nameless", "Nobody", json!({"title": null})),
@@ -149,7 +149,14 @@ fn answers_have_the_form_of_the_websites() {
     for q in ["fences history", "hedgerows minos", "garden walls"] {
         let docs = hardcover.get(&[("q", q)]).unwrap();
         assert_eq!(docs[0]["title"], "Utility of Fences", "{q}");
+        assert_eq!(docs[0].get("series_name"), None);
     }
+    // unless it is the series that is searched for
+    let docs = hardcover
+        .get(&[("q", "series_name:(garden walls)")])
+        .unwrap();
+    let series = book(&docs[0], 0.0).series.swap_remove(0);
+    assert_eq!((&*series.name, &*series.position), ("Garden Walls", "2"));
 }
 
 #[test]

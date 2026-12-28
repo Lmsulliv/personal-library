@@ -835,6 +835,15 @@ impl Catalogue for OpenLibrary {
     }
 }
 
+fn without_series(mut docs: Vec<Value>) -> Vec<Value> {
+    for doc in docs.iter_mut().filter_map(Value::as_object_mut) {
+        for field in ["series_key", "series_name", "series_position"] {
+            doc.remove(field);
+        }
+    }
+    docs
+}
+
 /// A token by itself, as it may be given with the word that goes before it in requests.
 pub(crate) fn bearer(token: &str) -> String {
     static BEARER: LazyLock<Regex> =
@@ -843,8 +852,8 @@ pub(crate) fn bearer(token: &str) -> String {
 }
 
 /// A second catalogue, for books that the first lacks. Its answers are put in Open Library's
-/// form, so both are matched equally strictly. Series are left out: their keys mean
-/// nothing to Open Library, which is what the rest of the program asks about them.
+/// form, so both are matched equally strictly. Series are left out, except from searches by their name:
+/// their keys mean nothing to Open Library, which is what the rest of the program asks about them.
 pub struct Hardcover {
     desk: Desk,
     /// Asked instead of the website.
@@ -856,6 +865,8 @@ pub struct Hardcover {
 impl Hardcover {
     /// What its book keys start with.
     pub const KEY: &str = "hardcover:";
+    /// What the keys of its series start with.
+    pub(crate) const SERIES: &str = "hardcover-series:";
     /// Allows 60 requests a minute, 5000 a day.
     pub(crate) const URL: &str = "https://api.hardcover.app/v1/graphql";
     /// Books with the right words to choose the closest from, in a copy on this computer. The most
@@ -980,6 +991,9 @@ impl Catalogue for Hardcover {
             for doc in docs.iter_mut().filter_map(Value::as_object_mut) {
                 doc.remove("edition_count");
             }
+            if !matches!(params, [("q", text)] if text.starts_with("series_name:")) {
+                docs = without_series(docs);
+            }
             // Some titles were entered as an author by mistake, once each. They would rule out
             // the books that are really called that.
             if let [("author", _)] = params
@@ -998,7 +1012,9 @@ impl Catalogue for Hardcover {
 
     fn misread(&self, words: &[String]) -> Result<Vec<Value>, LookupFailed> {
         let local = self.local.as_ref();
-        local.map_or(Ok(Vec::new()), |local| local.misread(words))
+        local.map_or(Ok(Vec::new()), |local| {
+            local.misread(words).map(without_series)
+        })
     }
 
     fn requests(&self) -> u64 {

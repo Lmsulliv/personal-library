@@ -7,6 +7,7 @@ mod gap;
 pub mod hardcover_copy;
 pub mod local;
 pub mod memory;
+mod numbered;
 mod row;
 pub mod second_look;
 mod several;

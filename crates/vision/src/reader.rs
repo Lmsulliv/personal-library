@@ -221,6 +221,7 @@ impl Reader {
         scored: &[(Line, f64)],
     ) -> Result<()> {
         let mut found: Vec<Vec<(Line, f64)>> = vec![Vec::new(); regions.len()];
+        let mut marks: Vec<Vec<String>> = vec![Vec::new(); regions.len()];
         let ocr = self.text.get(true)?;
         for sheet in spines::sheets(image, regions)? {
             // By place, so that letters of different books aren't joined to words.
@@ -232,8 +233,13 @@ impl Reader {
                 }
             }
             for (place, readings) in places {
-                found[sheet.region(place)].extend(sound(readings));
+                let region = sheet.region(place);
+                marks[region].extend(readings.iter().filter_map(mark));
+                found[region].extend(sound(readings));
             }
+        }
+        for (region, marks) in regions.iter_mut().zip(marks) {
+            region.marks = marks;
         }
         for (region, again) in regions.iter_mut().zip(found) {
             if again.is_empty() {
@@ -347,6 +353,17 @@ impl Reader {
             .filter(|t| t.trim_matches(is_space).chars().count() >= 3)
             .collect())
     }
+}
+
+/// A digit or Roman numeral by itself, which `sound` leaves out. Not 1 or I, as any upright stroke
+/// or the edge of a picture is read as that.
+fn mark(reading: &Reading) -> Option<String> {
+    let text = reading.text.trim_matches(|c: char| !is_alnum(c));
+    let numeral = matches!(
+        text,
+        "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "V" | "X"
+    );
+    (numeral && reading.score >= 0.9).then(|| text.into())
 }
 
 /// The readings that are sure enough, as lines with their scores.

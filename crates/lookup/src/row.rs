@@ -10,6 +10,7 @@ use indexmap::IndexMap;
 use regex::Regex;
 
 use crate::catalogue::length;
+use crate::numbered;
 use crate::{Catalogue, Scene};
 
 /// A value for each spine and volume.
@@ -118,6 +119,22 @@ pub fn fit(
                 .collect()
         })
         .collect();
+    // The number of the volume, if just one can be read.
+    let shown: Vec<Option<usize>> = row
+        .iter()
+        .map(|&i| {
+            let mut shown = numbered::numbers(&out[i].0).into_iter();
+            let (Some(n), None) = (shown.next(), shown.next()) else {
+                return None;
+            };
+            numbers.iter().position(|&m| m == n)
+        })
+        .collect();
+    for (score, y) in score.iter_mut().zip(&shown) {
+        if let Some(y) = *y {
+            score[y] += 3.0;
+        }
+    }
     let colour = compare_colours(library, &numbers, volumes, &full, scene);
     if let Some(colour) = &colour {
         for (score, colour) in score.iter_mut().flatten().zip(colour.iter().flatten()) {
@@ -170,6 +187,12 @@ pub fn fit(
         }
     }
     let order: Vec<usize> = through.iter().map(|t| first_largest(t)).collect();
+    let clue = |x: usize, y: usize| {
+        text[x][y] >= 0.5 || shown[x] == Some(y) || colour.as_ref().is_some_and(|c| c[x][y] >= 0.3)
+    };
+    if !order.iter().enumerate().any(|(x, &y)| clue(x, y)) {
+        return; // the order says nothing about which volume the row begins with
+    }
     let leads: Vec<f64> = through
         .iter()
         .zip(&order)
@@ -186,6 +209,9 @@ pub fn fit(
             continue;
         }; // already confirmed
         let mut clues = Vec::new();
+        if shown[x] == Some(y) {
+            clues.push("its number is on the spine".into());
+        }
         if read >= 0.5 {
             let how = if read >= 0.7 {
                 "reads"
@@ -241,6 +267,8 @@ fn read_titles(
     static ASIDE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\(.*?\)").expect("pattern is valid"));
     let mut generic: BTreeSet<String> = words(name).into_iter().collect();
+    let authors = volumes.values().flat_map(|b| &b.authors);
+    generic.extend(authors.flat_map(|a| words(a)));
     generic.extend(
         STOPWORDS
             .iter()
@@ -268,7 +296,11 @@ fn read_titles(
             read.extend(scene.zoom(bbox, lean).iter().flat_map(|t| words(t)));
         }
         read.retain(|w| {
-            length(w) >= 4 && is_alpha(w) && !generic.iter().any(|g| fuzz::ratio(w, g) >= 70.0)
+            length(w) >= 4
+                && is_alpha(w)
+                && !generic
+                    .iter()
+                    .any(|g| fuzz::ratio(w, g) >= 70.0 || g.starts_with(w.as_str()))
         });
         for (y, title) in own.iter().enumerate() {
             for t in title {

@@ -138,6 +138,9 @@ pub struct Region {
     pub ancestors: Vec<u64>,
     pub bbox: Rect,
     pub lines: Vec<Line>,
+    /// Digits and Roman numerals that stand by themselves on it. Too little to be a line, but often
+    /// the number of the volume.
+    pub marks: Vec<String>,
     pub isbn: Option<String>,
     pub look: Option<Look>,
     /// Outline as four points clockwise from the top left, when more exact than the box.
@@ -154,6 +157,7 @@ impl Region {
             ancestors: Vec::new(),
             bbox,
             lines,
+            marks: Vec::new(),
             isbn: None,
             look: None,
             corners: None,

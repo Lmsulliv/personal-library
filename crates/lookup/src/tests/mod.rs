@@ -8,6 +8,7 @@ mod identifying;
 mod local;
 mod misreading;
 mod network;
+mod numbered;
 mod remembering;
 mod support;
 
