@@ -97,7 +97,12 @@ pub fn agreement(a: &Quad, b: &Quad) -> f64 {
 
 /// The part of an outline, 0 to 1, that lies in a box.
 pub fn part_in(outline: &Quad, area: Rect) -> f64 {
-    size(&cut(outline, &turned(area, 0.0))) / size(outline).max(1e-6)
+    part_within(outline, &turned(area, 0.0))
+}
+
+/// The part of an outline, 0 to 1, that lies in another.
+pub fn part_within(outline: &Quad, other: &Quad) -> f64 {
+    size(&cut(outline, other)) / size(outline).max(1e-6)
 }
 
 #[cfg(test)]

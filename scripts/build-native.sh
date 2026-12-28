@@ -57,7 +57,7 @@ if [[ ! -e $prefix/lib/libopencv_objdetect.dylib ]]; then
   [[ -d $base/opencv-src ]] ||
     git clone -q --depth 1 --branch $opencv https://github.com/opencv/opencv.git $base/opencv-src
   quietly cmake -S $base/opencv-src -B $base/opencv-build $common -DOPENCV_GENERATE_PKGCONFIG=ON \
-    -DBUILD_LIST=core,imgproc,imgcodecs,videoio,highgui,calib3d,objdetect -DBUILD_TESTS=OFF \
+    -DBUILD_LIST=core,imgproc,imgcodecs,videoio,highgui,calib3d,features2d,objdetect -DBUILD_TESTS=OFF \
     -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_JPEG=ON -DBUILD_PNG=ON \
     -DBUILD_TIFF=ON -DBUILD_WEBP=ON -DBUILD_ZLIB=ON -DWITH_FFMPEG=ON -DWITH_AVFOUNDATION=ON -DWITH_OPENEXR=OFF \
     -DWITH_OPENJPEG=OFF -DWITH_JASPER=OFF -DWITH_AVIF=OFF -DWITH_EIGEN=OFF -DWITH_OPENCL=OFF -DWITH_ITT=OFF \
@@ -81,7 +81,7 @@ PKG_CONFIG_PATH = "$prefix/lib/pkgconfig"
 PKG_CONFIG = "$prefix/bin/pkg-config"
 OPENCV_LINK_PATHS = "$prefix/lib"
 OPENCV_INCLUDE_PATHS = "$prefix/include/opencv4"
-OPENCV_LINK_LIBS = "opencv_highgui,opencv_objdetect,opencv_calib3d,opencv_videoio,opencv_imgcodecs,opencv_imgproc,opencv_core"
+OPENCV_LINK_LIBS = "opencv_highgui,opencv_objdetect,opencv_calib3d,opencv_features2d,opencv_videoio,opencv_imgcodecs,opencv_imgproc,opencv_core"
 ORT_LIB_PATH = "$prefix/lib"
 ORT_PREFER_DYNAMIC_LINK = "1"
 LIBCLANG_PATH = "$(xcode-select -p)/usr/lib"

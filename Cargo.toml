@@ -17,7 +17,7 @@ anyhow = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-opencv = { version = "0.102", default-features = false, features = ["imgproc", "imgcodecs", "videoio", "highgui", "objdetect", "calib3d", "clang-runtime"] }
+opencv = { version = "0.102", default-features = false, features = ["imgproc", "imgcodecs", "videoio", "highgui", "objdetect", "calib3d", "features2d", "clang-runtime"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray"] }
 tempfile = "3"
 

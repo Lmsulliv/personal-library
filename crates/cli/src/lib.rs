@@ -6,6 +6,7 @@ pub mod live;
 pub mod output;
 pub mod review;
 pub mod score;
+pub mod shelf;
 
 use std::path::{Path, PathBuf};
 

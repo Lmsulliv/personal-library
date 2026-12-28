@@ -98,6 +98,30 @@ impl Line {
         length.max(0.0)
     }
 
+    /// The line as it is in another picture, given where each point of this one is there.
+    pub fn moved(&self, to: impl Fn([f64; 2]) -> [f64; 2]) -> Line {
+        let (cx, cy) = self.centre();
+        let (x, y) = self.direction;
+        let (along, high) = (self.length() / 2.0, self.size / 2.0);
+        let at = |a: f64, b: f64| to([cx + a * x - b * y, cy + a * y + b * x]);
+        let corners = if self.tilt().abs() < STRAIGHT {
+            turned(self.bbox, 0.0).map(&to)
+        } else {
+            [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                .map(|(a, b)| at(a * along, b * high))
+        };
+        let apart = |p: [f64; 2], q: [f64; 2]| [q[0] - p[0], q[1] - p[1]];
+        let ahead = apart(at(-along.max(1.0), 0.0), at(along.max(1.0), 0.0));
+        let across = apart(at(0.0, -high), at(0.0, high));
+        let far = ahead[0].hypot(ahead[1]).max(1e-6);
+        Line {
+            text: self.text.clone(),
+            bbox: around(&corners),
+            size: across[0].hypot(across[1]),
+            direction: (ahead[0] / far, ahead[1] / far),
+        }
+    }
+
     /// Whether the text is surely turned, and with it its book. The angle of a short word is not
     /// exact, so that has to be turned further.
     pub fn slanted(&self) -> bool {
@@ -200,6 +224,34 @@ impl Region {
         };
         let (wide, high) = (wide / 2.0, high / 2.0);
         [cx - wide, cy - high, cx + wide, cy + high]
+    }
+
+    /// The corners of the book, as exactly as they are known.
+    pub fn outline(&self) -> Quad {
+        self.corners
+            .unwrap_or_else(|| turned(self.straight(), self.lean))
+    }
+
+    /// The book as it is in another picture, given where each point of this one is there. That
+    /// picture may have been taken with the camera on its side. This one is its first ancestor.
+    pub fn moved(&self, to: impl Fn([f64; 2]) -> [f64; 2]) -> Region {
+        let mut corners = self.outline().map(&to);
+        let middle = |p: [f64; 2], q: [f64; 2]| [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
+        let [a, b, c, d] = corners;
+        let (head, foot) = (middle(a, b), middle(d, c));
+        // How far the way down the book is turned from straight down, clockwise.
+        let turn = (head[0] - foot[0]).atan2(foot[1] - head[1]);
+        let quarters = (turn / FRAC_PI_2).round();
+        // After a quarter turn clockwise, what was the bottom left is the top left.
+        corners.rotate_right(quarters.rem_euclid(4.0) as usize);
+        let lean = turn - quarters * FRAC_PI_2;
+        let lines = self.lines.iter().map(|l| l.moved(&to)).collect();
+        let mut moved = self.child(around(&corners), lines);
+        moved.marks = self.marks.clone();
+        moved.isbn = self.isbn.clone();
+        moved.corners = Some(corners);
+        moved.lean = if lean.abs() < STRAIGHT { 0.0 } else { lean };
+        moved
     }
 
     pub fn text(&self) -> String {
@@ -324,6 +376,45 @@ mod tests {
             region.corners = Some(corners);
             assert!(near(region.straight()));
         }
+    }
+
+    fn near(a: [f64; 2], b: [f64; 2]) -> bool {
+        (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6
+    }
+
+    #[test]
+    fn a_book_moves_to_a_larger_picture_with_its_text() {
+        let mut book = Region::new([10.0, 20.0, 30.0, 220.0], vec![]);
+        let title = [[25.0, 40.0], [25.0, 200.0], [15.0, 200.0], [15.0, 40.0]]; // read downwards
+        book.lines = vec![Line::from_quad("A LONG TITLE", title)];
+        let there = book.moved(|[x, y]| [2.0 * x + 5.0, 2.0 * y]);
+        assert_eq!(there.bbox, [25.0, 40.0, 65.0, 440.0]);
+        assert_eq!(there.lean, 0.0);
+        let line = &there.lines[0];
+        assert_eq!(line.bbox, [35.0, 80.0, 55.0, 400.0]);
+        assert!((line.size - 20.0).abs() < 1e-6 && line.direction.1 > 0.999);
+    }
+
+    #[test]
+    fn a_book_from_a_camera_on_its_side_stands_again() {
+        // The picture was turned a quarter: its x runs down, its y to the left.
+        let book = Region::new([20.0, 10.0, 220.0, 30.0], vec![]);
+        let there = book.moved(|[x, y]| [100.0 - y, x]);
+        assert_eq!(there.bbox, [70.0, 20.0, 90.0, 220.0]);
+        assert!(there.lean.abs() < 1e-9);
+        let want = [[70.0, 20.0], [90.0, 20.0], [90.0, 220.0], [70.0, 220.0]];
+        let got = there.corners.unwrap();
+        assert!(got.iter().zip(want).all(|(a, b)| near(*a, b)), "{got:?}");
+    }
+
+    #[test]
+    fn a_book_leans_in_a_picture_that_is_turned() {
+        let (sin, cos) = 0.3_f64.sin_cos();
+        let book = Region::new([10.0, 20.0, 30.0, 220.0], vec![]);
+        let there = book.moved(|[x, y]| [x * cos - y * sin, x * sin + y * cos]);
+        assert!((there.lean - 0.3).abs() < 1e-9);
+        let [x1, y1, x2, y2] = there.straight();
+        assert!((x2 - x1 - 20.0).abs() < 1e-6 && (y2 - y1 - 200.0).abs() < 1e-6);
     }
 
     #[test]

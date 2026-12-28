@@ -5,6 +5,7 @@ pub mod fuzz;
 pub mod grouping;
 pub mod marks;
 pub mod matching;
+pub mod shelf;
 pub mod types;
 
 pub use types::*;

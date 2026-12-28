@@ -70,11 +70,13 @@ a new copy.
     target/release/bookspotter rtsp://host/stream     # network stream
     target/release/bookspotter shelf.jpg photos/      # images and folders
     target/release/bookspotter tour.mp4 -o books.csv  # video, save results
+    target/release/bookspotter --shelf all.jpg left.jpg right.jpg -a out  # one bookshelf in several photos
 
 | Option | Effect |
 | --- | --- |
 | `-o FILE` | save the books found as `.csv` or `.json` (overwrites the file) |
 | `-a DIR` | save copies of images with the books outlined |
+| `-s`, `--shelf PHOTO...` | these photos, or those in a folder, are of [one bookshelf](#one-bookshelf-in-several-photos); give it again for another shelf |
 | `-r DIR` | queue the books found for [checking by hand](#checking-the-books) |
 | `--detail` | read video frames as closely as images: finds small spines, but each frame takes seconds |
 | `--no-guess` | only report confirmed books |
@@ -89,6 +91,30 @@ Images can be JPEG, PNG, WebP, BMP, TIFF or HEIC (iPhone photos). Folders are sc
 
 Press `q` in the preview window to quit. On macOS, the first webcam run asks for
 camera permission for your terminal or editor.
+
+### One bookshelf in several photos
+
+Photos of the same bookshelf can be put together: one of the whole shelf from further away, with close ones of parts of
+it, or only close ones that overlap. Each book then counts once, is read in every photo that shows it, and is
+recognised with the whole shelf as its surroundings. With `-a DIR` this saves two pictures of the whole shelf, made from the
+sharpest photo at each place: `NAME_shelf.jpg`, and `NAME_shelf_books.jpg` with the books labelled.
+
+There are two ways to say which photos belong together:
+
+- `--shelf` with the photos, or with a folder that has only those: `--shelf photos/bedroom -a out`. It takes everything
+  up to the next option, so give other photos to scan before it. The shelf is called after the folder, or else after
+  the first photo.
+- a file `shelves.json` in a folder of photos, which is used each time that folder is scanned. Photos
+  that it doesn't name are scanned as usual.
+
+      {
+        "Bedroom": ["IMG_3140.JPG", "IMG_3141.heic", "IMG_3142.heic"],
+        "Hall": ["IMG_2759.jpg", "IMG_2760.jpg"]
+      }
+
+The order of the photos doesn't matter, and they may be taken from different sides and distances. Each needs to overlap
+with at least one other; a photo that doesn't fit is named and scanned by itself. Take them on the same
+day if you can, as books that were moved in between may be shown twice or not at all.
 
 ## How it works
 
@@ -166,6 +192,22 @@ camera permission for your terminal or editor.
 
 Guesses print as `[guess 60%]` with the reason, are outlined in orange with a `?`
 (confirmed books are green), and have `status` set to `guess` in saved files.
+
+### How photos of one shelf are put together
+
+1. Each photo is read by itself, as above.
+2. Small details that look the same in two photos (SIFT) show how one lies over the other. As the spines are about in one
+   plane, one flat mapping does for a whole photo, with small shifts for books that stand out. The photo that shows
+   most of what the others do is the frame, and the others are laid over it, if need be by way of each other.
+3. Outlines at the same place are the same book, unless their text says otherwise. The photo that shows all of a book best gives
+   its outline: a sharp one, but one counts for less towards its edges, and the frame is preferred to photos that are
+   hardly sharper. A book that one photo has at one place and another photo at another was moved, and is kept once. An
+   outline without text is left out if a better photo shows something else there.
+4. The picture is made from the sharpest photo at each place, with its colours matched to the frame. No seam
+   runs through a book.
+5. The books are first recognised in each photo by itself. Photos that agree on a book make each other surer. What is
+   still unknown is then looked up by its text from all photos together, and the books of the whole shelf vouch
+   for each other as in step 4 above, with the text of each photo in turn.
 
 ### Memory
 
@@ -278,9 +320,9 @@ and outlines that fit less closely.
 | --- | --- |
 | `crates/core` | text matching, and which text and boxes belong to one book; no images or network |
 | `crates/ocr` | reads text: a port of the parts of [RapidOCR](https://github.com/RapidAI/RapidOCR) that are needed |
-| `crates/vision` | finds books, fits outlines, reads barcodes and picture files |
+| `crates/vision` | finds books, fits outlines, reads barcodes and picture files, and lays photos of one shelf over each other |
 | `crates/lookup` | Open Library and Hardcover (online, or copies on this computer), memory, and guessing from neighbours |
-| `crates/cli` | the `bookspotter`, `review_books`, `index_books`, `index_hardcover` and `score_outlines` programs, and live video |
+| `crates/cli` | putting it all together: the `bookspotter`, `review_books`, `index_books`, `index_hardcover` and `score_outlines` programs, and live video |
 | `crates/crops`, `training` | tuning the detector |
 
 Tests: `cargo test`, and `cargo test --release --manifest-path training/Cargo.toml --target-dir target/training`

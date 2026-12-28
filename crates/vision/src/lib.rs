@@ -1,6 +1,7 @@
 //! Finding books in images and reading them.
 
 pub mod abreast;
+pub mod align;
 pub mod colour;
 pub mod detector;
 pub mod files;
@@ -11,5 +12,6 @@ mod pixels;
 pub mod reader;
 mod slant;
 mod spines;
+pub mod stitch;
 
 pub use reader::Reader;

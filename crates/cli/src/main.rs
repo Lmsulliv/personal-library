@@ -8,15 +8,20 @@ use std::sync::atomic::Ordering;
 use bookspotter::app::{App, Options, lock, run_sources};
 use bookspotter::live::{INTERRUPTED, RUNNING};
 use bookspotter_core::log;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 
 /// Identify books in images or live video.
 #[derive(Parser)]
 #[command(name = "bookspotter", version)]
 struct Args {
     /// image, folder of images and .mov videos, video file, stream URL (rtsp/http), or camera number
-    #[arg(value_name = "SOURCE", default_value = "0")]
+    /// [default: 0]
+    #[arg(value_name = "SOURCE")]
     sources: Vec<String>,
+    /// photos of one bookshelf, or a folder of them, to put together to one picture of all of it;
+    /// give it again for another shelf
+    #[arg(short, long, value_name = "PHOTO", num_args = 1..)]
+    shelf: Vec<String>,
     /// save the books found to a .csv or .json file
     #[arg(short, long, value_parser = output_file)]
     output: Option<PathBuf>,
@@ -68,7 +73,16 @@ fn seconds(value: &str) -> Result<f64, String> {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    // Each time that --shelf is given is another shelf.
+    let shelves: Vec<Vec<String>> = matches
+        .get_occurrences::<String>("shelf")
+        .map(|shelves| shelves.map(|photos| photos.cloned().collect()).collect())
+        .unwrap_or_default();
+    if args.sources.is_empty() && shelves.is_empty() {
+        args.sources.push("0".into());
+    }
     let interrupted = || {
         // Results are saved as they are found, so stopping at once loses nothing.
         if INTERRUPTED.swap(true, Ordering::SeqCst) || !RUNNING.load(Ordering::SeqCst) {
@@ -96,7 +110,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    run_sources(&app, &args.sources);
+    run_sources(&app, &shelves, &args.sources);
     app.library.stop();
     let results = lock(&app.results);
     if let Err(e) = results.save() {
