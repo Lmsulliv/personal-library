@@ -103,6 +103,9 @@ camera permission for your terminal or editor.
    In images, and with `--detail`, each spine is then read again by itself: laid level, made one size,
    and packed on sheets with the others. This adds text that was missed, and replaces a line only with a clearly
    fuller one.
+   Thin books often share an outline. It is parted if the titles in it run side by side, and either much the same
+   words are on both sides, as with volumes of a series, or a dark groove between them runs the length of the spine.
+   Each book is then read once more by itself.
 3. Open Library is searched, and a result counts only if its title and author
    (or a long, distinctive title) match the text. ISBN barcodes are looked up directly.
    Praise and advertising are left out first: "#1 New York Times bestseller", "Winner of the Pulitzer Prize", "Now a

@@ -1,5 +1,6 @@
 //! Finding books in images and reading them.
 
+pub mod abreast;
 pub mod colour;
 pub mod detector;
 pub mod files;

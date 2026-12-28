@@ -17,6 +17,7 @@ use opencv::core::{
 use opencv::objdetect::BarcodeDetector;
 use opencv::{imgproc, prelude::*};
 
+use crate::abreast::part_abreast;
 use crate::colour::of_book;
 use crate::detector::BookDetector;
 use crate::files::ocr_models;
@@ -107,6 +108,11 @@ impl Reader {
         let mut regions = self.books(image, careful, lines, boxes)?;
         if detail {
             self.read_spines(image, &mut regions, &scored)?;
+            // Books that shared an outline are read again, now each by itself.
+            let (whole, mut parted) = part_abreast(image, regions)?;
+            self.read_spines(image, &mut parted, &scored)?;
+            regions = whole;
+            regions.extend(parted);
         }
         for (code, bbox) in isbns(&self.barcode, image)? {
             let (cx, cy) = ((bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0);
