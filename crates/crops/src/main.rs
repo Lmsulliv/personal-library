@@ -15,14 +15,14 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use bookspotter_core::Rect;
 use bookspotter_core::grouping::area;
+use bookspotter_core::marks::Marks;
+use bookspotter_core::{Rect, STRAIGHT};
 use bookspotter_vision::images::load_image;
 use clap::Parser;
 use opencv::core::{self, Mat, Point, Scalar, Vector};
 use opencv::prelude::*;
 use opencv::{imgcodecs, imgproc};
-use serde::Deserialize;
 
 use chance::Chance;
 use scenes::{Photo, Sample, from_photo, invented, recolour};
@@ -44,12 +44,6 @@ struct Args {
     /// leave out photos whose names start with this
     #[arg(short, long, value_name = "NAME", num_args = 1..)]
     without: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct Marks {
-    books: Vec<Rect>,
-    unsure: Vec<Rect>,
 }
 
 fn load_photos(without: &[String]) -> Result<Vec<Photo>> {
@@ -104,11 +98,12 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let photos = load_photos(&args.without)?;
     let (mut spines, mut covers) = (Vec::new(), Vec::new());
-    for (photo, bbox) in photos
-        .iter()
-        .enumerate()
-        .flat_map(|(i, p)| p.books.iter().map(move |b| (i, *b)))
-    {
+    let marked = photos.iter().enumerate();
+    for (photo, book) in marked.flat_map(|(i, p)| p.books.iter().map(move |b| (i, *b))) {
+        if book.lean.abs() > STRAIGHT {
+            continue; // cutting it out would take parts of its neighbours along
+        }
+        let bbox = book.round();
         let (w, h) = (bbox[2] - bbox[0], bbox[3] - bbox[1]);
         if h > 1.8 * w && w > 10.0 {
             spines.push(Sample { photo, bbox });

@@ -70,6 +70,11 @@ pub trait Catalogue: Send + Sync {
         0
     }
 
+    /// Whether it answers at once, so that there is no need to save questions.
+    fn quick(&self) -> bool {
+        false
+    }
+
     /// Colours of a cover picture; None if there isn't one to be had.
     fn cover_look(&self, _cover: Option<i64>) -> Option<Look> {
         None
@@ -129,7 +134,7 @@ pub trait Catalogue: Send + Sync {
         {
             return Ok(None); // one word can't be confirmed on its own; saves lookups
         }
-        let (mut best, mut best_rank) = (None::<Book>, 0.0);
+        let (mut best, mut best_rank, mut best_editions) = (None::<Book>, 0.0, 0.0);
         for q in queries(&lines).iter().take(tries) {
             for doc in self.get(&[("q", q)])?.iter() {
                 let Some(full_title) = title(doc) else {
@@ -155,7 +160,7 @@ pub trait Catalogue: Send + Sync {
                         // right series, volume unknown
                         (found.title, found.isbn) = (title, None);
                     }
-                    (best, best_rank) = (Some(found), rank);
+                    (best, best_rank, best_editions) = (Some(found), rank, editions(doc));
                 }
             }
             if best.as_ref().is_some_and(|b| b.confidence >= 0.85) {
@@ -166,7 +171,7 @@ pub trait Catalogue: Send + Sync {
         // an author's name could match a biography titled with that name.
         if let Some(b) = &best
             && b.confidence < 0.8
-            && is_author(self, &b.title)?
+            && is_author(self, &b.title, best_editions)?
         {
             return Ok(None);
         }
@@ -194,6 +199,7 @@ pub trait Catalogue: Send + Sync {
 pub(crate) fn is_author<C: Catalogue + ?Sized>(
     catalogue: &C,
     name: &str,
+    book_editions: f64,
 ) -> Result<bool, LookupFailed> {
     let sorted = |name: &str| {
         let mut words = words(name);
@@ -202,10 +208,16 @@ pub(crate) fn is_author<C: Catalogue + ?Sized>(
     };
     let wanted = sorted(name);
     let docs = catalogue.get(&[("author", name)])?;
-    Ok(docs
-        .iter()
-        .flat_map(|d| strings(d, "author_name"))
-        .any(|a| sorted(&a) == wanted))
+    let own = |d: &&Value| {
+        strings(d, "author_name")
+            .iter()
+            .any(|a| sorted(a) == wanted)
+    };
+    let works: Vec<f64> = docs.iter().filter(own).map(editions).collect();
+    // Some titles were entered as an author by mistake, or are the name of who makes notebooks for
+    // fans. They have few books, all less known than the one with that title.
+    let known = |&n: &f64| book_editions <= 1.0 || n >= book_editions;
+    Ok(works.len() >= 5 || works.iter().any(known))
 }
 
 /// Make `count` lookups a few at a time and hand over the results in order, until
@@ -802,6 +814,10 @@ impl Catalogue for OpenLibrary {
         as_typed(self, text)
     }
 
+    fn quick(&self) -> bool {
+        self.local.is_some()
+    }
+
     /// Stays at none with a copy on this computer, where there is no need to save effort.
     fn requests(&self) -> u64 {
         self.desk.requests.load(Ordering::Relaxed)
@@ -939,11 +955,21 @@ impl Catalogue for Hardcover {
         if let Some(local) = &self.local {
             let mut docs = match params {
                 [q @ ("q", text)] => {
-                    // The website sees through joined and misread words, so do that here too. What
-                    // is found is matched just as strictly.
                     let mut docs = local.search(&[*q, ("limit", Self::PLENTY)])?;
                     if docs.is_empty() {
-                        docs = local.typed(text)?;
+                        // The website sees through words that were run together, so do that here
+                        // too. What is found is matched just as strictly.
+                        let mut wanted = Vec::new();
+                        let mut joined = false;
+                        for word in words(text).into_iter().filter(|w| !is_stopword(w)) {
+                            let parts = local.split(&word).unwrap_or_default();
+                            joined |= !parts.is_empty();
+                            wanted.extend(parts.into_iter().filter(|w| !is_stopword(w)));
+                            wanted.push(word);
+                        }
+                        if joined {
+                            docs = local.misread(&wanted)?;
+                        }
                     }
                     closest(text, docs)
                 }
@@ -964,6 +990,15 @@ impl Catalogue for Hardcover {
             return Ok(Arc::new(docs));
         }
         self.desk.get(params, || self.ask(params))
+    }
+
+    fn quick(&self) -> bool {
+        self.local.is_some()
+    }
+
+    fn misread(&self, words: &[String]) -> Result<Vec<Value>, LookupFailed> {
+        let local = self.local.as_ref();
+        local.map_or(Ok(Vec::new()), |local| local.misread(words))
     }
 
     fn requests(&self) -> u64 {

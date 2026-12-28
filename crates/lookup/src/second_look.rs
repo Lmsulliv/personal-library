@@ -3,21 +3,22 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use bookspotter_core::fuzz;
 use bookspotter_core::grouping::{bounds, overlap, shared};
 use bookspotter_core::matching::{
     Resemblance, bare, coverage, digit, identity, is_alpha, is_blurb, is_stopword, likeness,
-    line_words, resemblance, shown_title, words,
+    line_words, main_title, resemblance, shown_title, words,
 };
 use bookspotter_core::{Book, Found, Line, Rect, Region, alike, log, round_to};
 use indexmap::IndexMap;
 use regex::Regex;
 
 use crate::catalogue::{
-    all, book as entry, books, distinct, editions, is_author, length, queries, strings, title,
+    all, book as entry, books, distinct, editions, is_author, length, locked, queries, strings,
+    title, together,
 };
 use crate::gap::{Gap, gaps};
 use crate::{Catalogue, LookupFailed, Memory, Scene, row};
@@ -80,13 +81,26 @@ pub struct SecondLook {
     memory: Option<Arc<Memory>>,
     backup: Option<Arc<dyn Catalogue>>,
     /// When the backup may next be used.
-    backup_from: Option<Instant>,
+    backup_from: Mutex<Option<Instant>>,
     /// The number of requests after which to stop chasing hard cases.
     stop_at: u64,
     /// Remembered books not already confirmed in this scene.
     recalled: IndexMap<Vec<String>, Book>,
     /// Their labels -> bare title -> title.
     past: HashMap<Label, IndexMap<String, String>>,
+    /// What misread texts of this scene were taken for, by whether that is in `library`, and the
+    /// lines and their sizes. Searching for them takes the most time, and is wanted several times.
+    readings: Mutex<HashMap<Lettering, Reading>>,
+}
+
+/// See `SecondLook::readings`.
+type Lettering = (bool, Vec<(String, u64)>);
+
+/// The book that a misread text is surely from, or if there is none, the likeliest.
+#[derive(Clone, Default)]
+struct Reading {
+    sure: Option<Book>,
+    likely: Option<Book>,
 }
 
 impl SecondLook {
@@ -104,10 +118,11 @@ impl SecondLook {
             guessing: guess,
             memory,
             backup,
-            backup_from: None,
+            backup_from: Mutex::default(),
             stop_at: u64::MAX,
             recalled: IndexMap::new(),
             past: HashMap::new(),
+            readings: Mutex::default(),
         }
     }
 
@@ -118,6 +133,7 @@ impl SecondLook {
         blanks: bool,
         scene: Option<&dyn Scene>,
     ) -> Result<Vec<Found>> {
+        locked(&self.readings).clear();
         let mut found = self.split(found)?;
         let here: HashSet<Vec<String>> = found
             .iter()
@@ -143,8 +159,15 @@ impl SecondLook {
         self.stop_at = self.library.requests() + 50;
         let mut found = self.join(found)?;
         self.respace(&mut found)?;
-        self.respell(&mut found)?;
-        self.ask_backup(&mut found);
+        // Asking a website takes long, so only do that for what can't be found otherwise.
+        let quick = self.backup.as_ref().is_some_and(|b| b.quick());
+        let known = if quick {
+            self.backup_answers(&found, |backup, region| backup.identify(region, 3))
+        } else {
+            HashMap::new()
+        };
+        self.respell(&mut found, &known)?;
+        self.ask_backup(&mut found, known);
         if self.guessing {
             self.guess(&mut found, blanks)?;
             reinforce(&mut found);
@@ -157,30 +180,65 @@ impl SecondLook {
         self.library.requests() >= self.stop_at
     }
 
-    fn ask_backup(&mut self, found: &mut [Found]) {
-        let Some(backup) = &self.backup else { return };
-        for (region, book) in found {
-            if book.is_some() || self.backup_from.is_some_and(|from| Instant::now() < from) {
-                continue;
+    /// `known` are answers that the backup catalogue gave before.
+    fn ask_backup(&self, found: &mut [Found], known: HashMap<u64, Option<Book>>) {
+        let answers = self.backup_answers(found, |backup, region| {
+            let exact = match known.get(&region.id) {
+                Some(book) => book.clone(),
+                None => backup.identify(region, 2)?,
+            };
+            if exact.is_some() || region.isbn.is_some() {
+                return Ok(exact);
             }
-            match backup.identify(region, 2) {
-                Ok(Some(b)) => {
-                    *book = Some(Book {
-                        basis: "found on Hardcover, not on Open Library".into(),
-                        ..b
-                    });
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    // it's only a backup, so carry on without it
-                    self.backup_from = Some(Instant::now() + Self::BACKUP_PAUSE);
-                    let minutes = Self::BACKUP_PAUSE.as_secs() / 60;
-                    log(format!(
-                        "Not using Hardcover for the next {minutes} minutes: {e}"
-                    ));
-                }
-            }
+            self.misread(backup, &without_blurbs(region), false)
+        });
+        for (region, book) in found.iter_mut().filter(|(_, b)| b.is_none()) {
+            *book = answers.get(&region.id).cloned().flatten().map(from_backup);
         }
+    }
+
+    /// Ask the backup catalogue about all that is unknown until it fails: a few at a time if that is
+    /// a copy on this computer, but a website only one by one.
+    fn backup_answers(
+        &self,
+        found: &[Found],
+        ask: impl Fn(&dyn Catalogue, &Region) -> Result<Option<Book>> + Sync,
+    ) -> HashMap<u64, Option<Book>> {
+        let mut answers = HashMap::new();
+        let Some(backup) = &self.backup else {
+            return answers;
+        };
+        let mut from = locked(&self.backup_from);
+        if from.is_some_and(|from| Instant::now() < from) {
+            return answers;
+        }
+        let open: Vec<&Region> = found
+            .iter()
+            .filter(|(_, b)| b.is_none())
+            .map(|(r, _)| r)
+            .collect();
+        let look = |i: usize| ask(&**backup, open[i]);
+        let mut take = |i: usize, answer| match answer {
+            Ok(book) => {
+                answers.insert(open[i].id, book);
+                true
+            }
+            Err(e) => {
+                // it's only a backup, so carry on without it
+                *from = Some(Instant::now() + Self::BACKUP_PAUSE);
+                let minutes = Self::BACKUP_PAUSE.as_secs() / 60;
+                log(format!(
+                    "Not using Hardcover for the next {minutes} minutes: {e}"
+                ));
+                false
+            }
+        };
+        if backup.quick() {
+            together(open.len(), look, take);
+        } else {
+            let _ = (0..open.len()).all(|i| take(i, look(i)));
+        }
+        answers
     }
 
     // -- telling volumes apart
@@ -415,68 +473,208 @@ impl SecondLook {
 
     /// Look for books whose title and author are spelled much like what is still unknown. Only a
     /// copy of the catalogue on this computer can be searched for that.
-    fn respell(&self, found: &mut [Found]) -> Result<()> {
+    ///
+    /// `known` are exact answers from the backup catalogue. Those go before books that are only
+    /// spelled much like the text, unless these fit better.
+    fn respell(&self, found: &mut [Found], known: &HashMap<u64, Option<Book>>) -> Result<()> {
         let open = |(i, (region, book)): (usize, &Found)| {
             (book.is_none() && region.isbn.is_none()).then(|| (i, without_blurbs(region)))
         };
         let open: Vec<(usize, Vec<Line>)> = found.iter().enumerate().filter_map(open).collect();
         let answers = all(open.len(), |n| {
             let lines = &open[n].1;
-            let mut book = self.misread(lines, false)?;
-            // Two books may have been taken for one.
-            for line in lines.iter().filter(|_| lines.len() > 1) {
-                if book.is_none() && letters_on(line) >= 14 {
-                    book = self.misread(std::slice::from_ref(line), false)?;
+            let mut book = self.misread(&*self.library, lines, false)?;
+            // Two books may have been taken for one. The one that is read best counts.
+            if book.is_none() && lines.len() > 1 {
+                for line in lines.iter().filter(|l| letters_on(l) >= 14) {
+                    let one = self.misread(&*self.library, std::slice::from_ref(line), false)?;
+                    let known = book.as_ref().map_or(0.0, |b| b.confidence);
+                    book = one.filter(|b| b.confidence > known).or(book);
                 }
             }
             Ok(book)
         })?;
-        for ((i, _), book) in open.iter().zip(answers) {
-            found[*i].1 = book;
+        for ((i, lines), alike) in open.iter().zip(answers) {
+            let (region, book) = &mut found[*i];
+            let exact = known.get(&region.id).cloned().flatten();
+            *book = match (exact, alike) {
+                // This has more to say about it, such as its series.
+                (Some(exact), Some(alike)) if same_book(&exact, &alike) => Some(Book {
+                    confidence: exact.confidence.max(alike.confidence),
+                    ..alike
+                }),
+                (Some(exact), Some(alike))
+                    if fits_text(&alike, lines)
+                        > fits_text(&exact, lines)
+                            - if exact.confidence >= 0.8 { 0.0 } else { 2.0 } =>
+                {
+                    Some(alike)
+                }
+                (Some(exact), alike) if exact.confidence >= 0.8 || alike.is_some() => {
+                    Some(from_backup(exact))
+                }
+                (_, alike) => alike,
+            };
         }
         Ok(())
     }
 
     /// The book that some lines with misread letters are from. With `guess`, also if only its
-    /// title fits, which other books may have too.
-    fn misread(&self, lines: &[Line], guess: bool) -> Result<Option<Book>> {
-        let mut wanted = Vec::new();
-        for word in line_words(lines).into_iter().filter(|w| is_alpha(w)) {
+    /// title fits, which other books may have too. That has no confidence if it is one word that is
+    /// the title of many books.
+    fn misread(
+        &self,
+        catalogue: &dyn Catalogue,
+        lines: &[Line],
+        guess: bool,
+    ) -> Result<Option<Book>> {
+        let texts = lines.iter().map(|l| (l.text.clone(), l.size.to_bits()));
+        let key = (
+            std::ptr::addr_eq(catalogue, &*self.library),
+            texts.collect::<Vec<_>>(),
+        );
+        let known = locked(&self.readings).get(&key).cloned();
+        let reading = match known {
+            Some(reading) => reading,
+            None => {
+                let reading = self.read(catalogue, lines)?;
+                locked(&self.readings).insert(key, reading.clone());
+                reading
+            }
+        };
+        Ok(if guess { reading.likely } else { reading.sure })
+    }
+
+    fn read(&self, catalogue: &dyn Catalogue, lines: &[Line]) -> Result<Reading> {
+        let (mut whole, mut wanted) = (Vec::new(), Vec::new());
+        for word in line_words(lines).iter().filter_map(|w| lettered(w)) {
             wanted.extend(self.library.split_word(&word).unwrap_or_default());
-            wanted.push(word);
+            wanted.push(word.clone());
+            whole.push(word);
         }
-        wanted.retain(|w| length(w) >= 4 && !is_stopword(w));
-        let wanted = distinct(wanted);
-        if wanted.len() < if guess { 1 } else { 2 } {
-            return Ok(None);
+        let telling = |words: Vec<String>| {
+            distinct(
+                words
+                    .into_iter()
+                    .filter(|w| length(w) >= 4 && !is_stopword(w)),
+            )
+        };
+        let (whole, wanted) = (telling(whole), telling(wanted));
+        if wanted.is_empty() {
+            return Ok(Reading::default());
         }
-        // Each with how well it fits, and that with something added for many editions: entries with
-        // mistakes in them, and lesser books of the same name, have few.
-        let mut close: Vec<(f64, Resemblance, Book)> = Vec::new();
-        let docs = self.library.misread(&wanted)?;
+        let mut docs = catalogue.misread(&wanted)?;
+        if whole.len() < wanted.len() {
+            docs.extend(catalogue.misread(&whole)?); // it may have been one word after all
+        }
+        let seen = line_words(lines);
+        let mut close: Vec<Close> = Vec::new();
         for doc in docs.iter().filter(|d| title(d).is_some()) {
-            let book = entry(doc, 0.0);
-            if let Some(r) = resemblance(&book.title, &book.authors, lines)
-                && (r.sure || guess && r.likely)
+            let mut book = entry(doc, 0.0);
+            let (title, editions) = (shown_title(&book.title, &seen), editions(doc));
+            if let Some(mut r) = resemblance(&title, &book.authors, editions, lines)
+                && r.likely
             {
-                close.push((r.alike + 1.5 * (1.0 + editions(doc)).ln(), r, book));
+                // An entry without an author is a poor one.
+                let poor = book.authors.is_empty();
+                r.sure &= !poor;
+                let shown = main_title(&title).filter(|_| r.main).unwrap_or(&title);
+                if shown != book.title {
+                    // A subtitle that isn't on the book may be that of another volume.
+                    (book.title, book.isbn) = (shown.into(), None);
+                }
+                // The first author counts for more than a translator.
+                let first = book.authors.first().map(|a| words(a)).unwrap_or_default();
+                let first = first.last().is_some_and(|name| seen.contains(name));
+                let author = 6.0 * f64::from(u8::from(r.author)) + 2.0 * f64::from(u8::from(first));
+                close.push(Close {
+                    rank: r.close + 20.0 * r.explained + 1.5 * (1.0 + editions).ln() + author
+                        - if poor { 10.0 } else { 0.0 },
+                    editions,
+                    fit: r,
+                    book,
+                });
             }
         }
-        close.sort_by(|(a, p, _), (b, q, _)| (q.author.cmp(&p.author)).then(b.total_cmp(a)));
-        let Some((_, best, book)) = close.first().cloned() else {
+        close.sort_by(|a, b| b.rank.total_cmp(&a.rank));
+        let sure = if wanted.len() >= 2 {
+            self.choose(&docs, &close, lines, false)?
+        } else {
+            None
+        };
+        let likely = if sure.is_none() {
+            self.choose(&docs, &close, lines, true)?
+        } else {
+            None
+        };
+        Ok(Reading { sure, likely })
+    }
+
+    /// The best of the books that are close to some lines, closest first, if it stands out.
+    fn choose(
+        &self,
+        docs: &[serde_json::Value],
+        close: &[Close],
+        lines: &[Line],
+        guess: bool,
+    ) -> Result<Option<Book>> {
+        let seen = line_words(lines);
+        let Some(Close {
+            editions,
+            fit: best,
+            book,
+            ..
+        }) = close.first().map(|first| {
+            // One that says more of what is on the book isn't ruled out by a shorter title.
+            let more = |c: &&Close| c.fit.sure && c.fit.explained >= first.fit.explained + 0.1;
+            let best = if guess || first.fit.sure {
+                first
+            } else {
+                close.iter().find(more).unwrap_or(first)
+            };
+            // Entries for one book may differ in spelling. The one with most editions has it right.
+            let same = close
+                .iter()
+                .filter(|c| c.fit.sure == best.fit.sure && variant(c, best));
+            first_max(same, |c| c.editions).unwrap_or(best).clone()
+        })
+        else {
             return Ok(None);
         };
-        let rival = |(_, r, b): &(f64, Resemblance, Book)| {
-            r.author == best.author
-                && r.alike > best.alike - 3.0
-                && fuzz::ratio(&bare(&b.title), &bare(&book.title)) < 80.0
-        };
-        if close.iter().any(rival) || !best.author && is_author(&*self.library, &book.title)? {
+        // If what fits best isn't sure, then others that fit less well aren't either.
+        if !best.sure && !guess {
             return Ok(None);
         }
+        // Titles that have all of the other are not rivals: the one that says more has gone first.
+        let rival = |other: &Close| {
+            other.fit.author == best.author
+                && other.fit.sure >= best.sure
+                && other.fit.close > best.close - 3.0
+                && other.fit.explained > best.explained - 0.1
+                && fuzz::partial_ratio(&bare(&other.book.title), &bare(&book.title)) < 85.0
+        };
+        if close.iter().any(rival) || !best.author && is_name(docs, &seen, best.whole, guess) {
+            return Ok(None);
+        }
+        if !best.author {
+            for title in [Some(book.title.as_str()), main_title(&book.title)] {
+                if let Some(title) = title
+                    && is_author(&*self.library, title, editions)?
+                {
+                    return Ok(None);
+                }
+            }
+        }
         if guess {
+            // Many books are called "Beyond" or "Peter". Going by that alone only makes sense if
+            // one of them has a good part of all their editions.
+            let vague = !best.author && words(&book.title).len() == 1 && !stands_out(docs, &book);
             return Ok(Some(Book {
-                confidence: round_to((best.alike / 100.0 - 0.4).min(0.6), 2),
+                confidence: if vague {
+                    0.0
+                } else {
+                    round_to((best.alike / 100.0 - 0.4).min(0.6), 2)
+                },
                 isbn: None,
                 reason: "partly matches the text".into(),
                 ..book
@@ -835,10 +1033,26 @@ impl SecondLook {
                 }
                 if book.is_none() {
                     let lines = without_blurbs(region);
-                    *book = self.misread(&lines, true)?;
-                    if book.is_none() {
-                        *book = self.by_text(region, &near)?;
+                    let mut alike = self.misread(&*self.library, &lines, true)?;
+                    if alike.is_none()
+                        && let Some(backup) = &self.backup
+                    {
+                        alike = self.misread(&**backup, &lines, true)?;
                     }
+                    // Books that go with those around them have more confidence.
+                    let alike = alike.filter(|b| b.confidence > 0.0);
+                    let seen = line_words(&lines);
+                    // "DRAGONWATCH" is "Dragonwatch" rather than "Dragon Watch".
+                    let exact = |b: &Book| {
+                        let title = words(&b.title);
+                        let same = title.iter().all(|w| seen.contains(w));
+                        fuzz::ratio(&title.concat(), &seen.concat()) + f64::from(u8::from(same))
+                    };
+                    let better = |b: &Book| match &alike {
+                        Some(a) => link(b, &near).0 >= 0.25 || exact(b) > exact(a),
+                        None => true,
+                    };
+                    *book = self.by_text(region, &near)?.filter(better).or(alike);
                     if let Some((gap, b)) = wanted(&gaps, book) {
                         gap.back(b);
                     } else {
@@ -1102,9 +1316,9 @@ impl SecondLook {
         }
         let mut pool = Vec::new();
         for n in near {
-            pool.extend(self.related(n)?);
+            pool.extend(self.related(n)?.into_iter().map(|b| (b, 0.0)));
         }
-        pool.extend(self.recalled.values().cloned());
+        pool.extend(self.recalled.values().map(|b| (b.clone(), 0.0)));
         // The least common words are usually the longest; one may be misread.
         let long: BTreeSet<&String> = seen
             .iter()
@@ -1128,9 +1342,9 @@ impl SecondLook {
                         .get(&[("q", &format!("{start}*{genre}")), ("limit", "40")])
                 };
                 let docs = begins(5)?;
-                pool.extend(books(&docs));
+                pool.extend(counted(&docs));
                 if docs.len() == 40 && length(w) >= 9 {
-                    pool.extend(books(&begins(7)?)); // too many to be sure it's among them
+                    pool.extend(counted(&begins(7)?)); // too many to be sure it's among them
                 }
             }
         }
@@ -1138,11 +1352,12 @@ impl SecondLook {
             if self.tired() {
                 break;
             }
-            pool.extend(books(&self.library.get(&[("q", &q)])?));
+            pool.extend(counted(&self.library.get(&[("q", &q)])?));
         }
-        let pool: IndexMap<String, Book> = pool.into_iter().map(|b| (b.key.clone(), b)).collect();
+        let pool: IndexMap<String, (Book, f64)> =
+            pool.into_iter().map(|b| (b.0.key.clone(), b)).collect();
         let mut options = Vec::new();
-        for b in pool.into_values() {
+        for (b, editions) in pool.into_values() {
             let title = shown_title(&b.title, &seen);
             let text = likeness(&title, &b.authors, &lines);
             let (beside, before) = (link(&b, near), self.recall_link(&b));
@@ -1171,21 +1386,27 @@ impl SecondLook {
             } else {
                 format!("; {why}")
             };
-            options.push(Book {
+            let confidence = round_to((0.55 * text + link).min(0.79), 2);
+            // Among books that fit alike, the one with just this title, and then the best known.
+            let exact = fuzz::ratio(&words(&title).concat(), &seen.concat()) / 100.0;
+            let rank = confidence + 0.1 * exact + 0.01 * (1.0 + editions).ln();
+            let book = Book {
                 title,
-                confidence: round_to((0.55 * text + link).min(0.79), 2),
+                confidence,
                 isbn: None,
                 reason: format!("partly matches the text{why}"),
                 ..b
-            });
+            };
+            options.push((rank, book));
         }
-        options.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+        options.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+        let options: Vec<Book> = options.into_iter().map(|(_, b)| b).collect();
         let Some(best) = options.first().map(|b| b.confidence) else {
             return Ok(None);
         };
         let mut close: Vec<Book> = options
             .into_iter()
-            .filter(|b| b.confidence >= best - 0.08)
+            .filter(|b| (best - 0.08..=best).contains(&b.confidence))
             .take(4)
             .collect();
         if close.len() < 2 {
@@ -1364,6 +1585,126 @@ impl SecondLook {
             .get(&[("q", &format!("series_key:{key}")), ("limit", "60")])?;
         Ok(books(&docs).find(|b| !taken.contains(&b.key) && position(b, key) == Some(number)))
     }
+}
+
+/// Books with their numbers of editions.
+fn counted(docs: &[serde_json::Value]) -> impl Iterator<Item = (Book, f64)> {
+    let docs = docs.iter().filter(|d| title(d).is_some());
+    docs.map(|d| (entry(d, 0.0), editions(d)))
+}
+
+/// Whether a book has at least a third of the editions of all books with its title.
+fn stands_out(docs: &[serde_json::Value], book: &Book) -> bool {
+    let name = |title: &str| bare(main_title(title).unwrap_or(title));
+    let wanted = name(&book.title);
+    let (mut own, mut others) = (0.0, 0.0);
+    let mut seen = HashSet::new();
+    for (b, n) in counted(docs).filter(|(b, _)| name(&b.title) == wanted) {
+        if seen.insert(b.key.clone()) {
+            *if by_same(&b, book) {
+                &mut own
+            } else {
+                &mut others
+            } += n.max(1.0);
+        }
+    }
+    2.0 * own >= others
+}
+
+/// Whether two books share an author, whose name may be written in other ways.
+fn by_same(a: &Book, b: &Book) -> bool {
+    let names = |b: &Book| -> HashSet<String> {
+        let names = b.authors.iter().flat_map(|a| words(a));
+        names.filter(|w| length(w) >= 4).collect()
+    };
+    !names(a).is_disjoint(&names(b))
+}
+
+/// Whether two entries are one book that is spelled in two ways. Volumes differ in their numbers.
+fn variant(a: &Close, b: &Close) -> bool {
+    let digits = |c: &Close| -> String {
+        c.book
+            .title
+            .chars()
+            .filter(|c| digit(*c).is_some())
+            .collect()
+    };
+    (a.fit.close - b.fit.close).abs() <= 6.0
+        && fuzz::ratio(&bare(&a.book.title), &bare(&b.book.title)) >= 90.0
+        && digits(a) == digits(b)
+        && by_same(&a.book, &b.book)
+}
+
+/// Whether two catalogues' entries are one book.
+fn same_book(a: &Book, b: &Book) -> bool {
+    let title = |b: &Book| bare(main_title(&b.title).unwrap_or(&b.title));
+    let surnames = |b: &Book| -> HashSet<String> {
+        let authors = b.authors.iter().map(|a| words(a));
+        authors.filter_map(|mut a| a.pop()).collect()
+    };
+    title(a) == title(b) && !surnames(a).is_disjoint(&surnames(b))
+}
+
+/// How well a book fits some lines, and how much of them it accounts for.
+fn fits_text(book: &Book, lines: &[Line]) -> f64 {
+    let fit = resemblance(&book.title, &book.authors, 0.0, lines);
+    fit.map_or(0.0, |r| r.close + 20.0 * r.explained)
+}
+
+fn from_backup(book: Book) -> Book {
+    let more = if book.basis.is_empty() { "" } else { "; " };
+    let basis = format!(
+        "found on Hardcover, not on Open Library{more}{}",
+        book.basis
+    );
+    Book { basis, ..book }
+}
+
+/// A book that a misread text may be from.
+#[derive(Clone)]
+struct Close {
+    /// How well it fits, with something added for many editions: entries with mistakes in them,
+    /// and lesser books of the same name, have few.
+    rank: f64,
+    editions: f64,
+    fit: Resemblance,
+    book: Book,
+}
+
+/// A word with digits that were read for letters put right, as in "JACK5ON". Those at its ends may
+/// be volume numbers or dirt. None if there are none but digits.
+fn lettered(word: &str) -> Option<String> {
+    if is_alpha(word) {
+        return Some(word.into());
+    }
+    let ends = |c: char| digit(c).is_some() || c == '_';
+    let letter = |c: char| match c {
+        '0' => 'o',
+        '1' => 'i',
+        '3' => 'e',
+        '4' => 'a',
+        '5' => 's',
+        '6' => 'g',
+        '7' => 't',
+        '8' => 'b',
+        c => c,
+    };
+    let word: String = word.trim_matches(ends).chars().map(letter).collect();
+    Some(word).filter(|w| is_alpha(w))
+}
+
+/// Whether the text is the name of the author of some of these books rather than a title that is
+/// this much like it: "JAANES PATTERSON" isn't "Japanese Pattern". For a guess it has to be more so.
+fn is_name(docs: &[serde_json::Value], seen: &[String], alike: f64, guess: bool) -> bool {
+    let run = seen.concat();
+    let authors = docs.iter().flat_map(|d| strings(d, "author_name"));
+    let names = authors.map(|a| words(&a)).filter(|name| name.len() >= 2);
+    let mut fits = names.map(|mut name| {
+        let straight = fuzz::ratio(&name.concat(), &run);
+        name.rotate_right(1); // the surname first
+        straight.max(fuzz::ratio(&name.concat(), &run))
+    });
+    fits.any(|fit| fit >= 80.0 && if guess { fit > alike } else { fit >= alike })
 }
 
 fn pattern(pattern: &str) -> Regex {

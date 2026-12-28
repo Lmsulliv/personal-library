@@ -108,8 +108,9 @@ camera permission for your terminal or editor.
    With a copy of Open Library on this computer, words that were run together (`THELOSTHERO`) are
    then taken apart, and what is still unknown is looked up again. Misread letters
    (`RHYTHMOWAR / BRANDON SANDERSO`) are compared with the words of the whole catalogue, and a book counts only if
-   its title and author fit as a whole, or a long title by itself fits nearly exactly. These show
-   `some letters were misread` as the reason.
+   its title and author fit as a whole, or a long title by itself fits nearly exactly, and no other book fits
+   better. Subtitles may be missing, and letters that look alike count as nearer. These show
+   `some letters were misread` as the reason. A copy of Hardcover on this computer is searched in the same way.
 5. Images are also read in enlarged, overlapping tiles, so a crowded shelf yields many books. Books
    are looked for at four scales (five in photos of about 3900 pixels or more), and an outline is kept only if enough of the views that could see
    that book agree on it. Outlines round several books, or part of one, are dropped. Faint finds
@@ -213,14 +214,15 @@ if there is one, and otherwise openlibrary.org. Verdicts don't change what is re
 
 ## Checking the outlines
 
-`outlines/truth.json` holds the 555 books marked by hand in seven photos in `toScan`, plus areas too
+`outlines/truth.json` holds the 1668 books marked by eye in 16 photos in `toScan`, plus areas too
 cluttered to mark. After changing how books are found, compare the scores:
 
     target/release/score_outlines          # books found, missed, falsely and tightly outlined
     target/release/score_outlines -a DIR   # also draw them: found green, missed red, false orange
 
 It works offline and leaves out photos that have been moved; copies in `outlines/` are used too. To add a photo,
-add its name to the file with boxes as `[left, top, right, bottom]` in pixels.
+add its name to the file with boxes as `[left, top, right, bottom]` in pixels. A leaning book takes a fifth
+number, the degrees it is turned clockwise about its middle; its box is as if it stood straight.
 
 ### Training the detector
 
@@ -244,6 +246,11 @@ are flattering. For a fair test, leave a bookcase out, with every photo of it, a
 
 Tested that way, bookcase by bookcase, the tuned detector finds 490 of the 555 books with 43 false outlines;
 the general one finds 466 with 45. The least scores a find needs (`TRAINED_CUTS`) were chosen on the same photos.
+
+The 555 are the books in the first seven photos, the only ones this detector was tuned on. In the nine photos marked
+later it finds 997 of 1113 with 119 false outlines. Their marks were started from its own outlines and corrected by eye,
+which flatters it a little. Tuning it further on those nine too, tested home by home, didn't help: 993 found, 109 false,
+and outlines that fit less closely.
 
 ## The code
 

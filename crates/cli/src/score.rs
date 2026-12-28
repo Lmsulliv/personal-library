@@ -1,7 +1,7 @@
 //! Comparing outlines with books marked by hand.
 
-use bookspotter_core::Rect;
-use bookspotter_core::grouping::{area, common};
+use bookspotter_core::marks::{Mark, Marks, agreement, part_in};
+use bookspotter_core::{Quad, Region, turned};
 
 /// How the outlines of one photo fared.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -14,22 +14,30 @@ pub struct Score {
     pub wrong: Vec<usize>,
 }
 
-/// Shared area over combined area.
-fn overlap(a: Rect, b: Rect) -> f64 {
-    let shared = common(a, b);
-    shared / (area(a) + area(b) - shared).max(1e-6)
+fn corners(region: &Region) -> Quad {
+    region.corners.unwrap_or_else(|| turned(region.bbox, 0.0))
+}
+
+/// Shared area over combined area. A straight book is compared by upright boxes.
+fn overlap(region: &Region, mark: &Mark) -> f64 {
+    if mark.lean == 0.0 {
+        agreement(&turned(region.bbox, 0.0), &mark.corners())
+    } else {
+        agreement(&corners(region), &mark.corners())
+    }
 }
 
 /// Match outlines to marked books, best overlap first. An outline finds a book when their
 /// overlap is at least half; one mostly inside an unclear area is not counted as wrong.
-pub fn score(boxes: &[Rect], books: &[Rect], unsure: &[Rect]) -> Score {
+pub fn score(found: &[Region], marks: &Marks) -> Score {
+    let Marks { books, unsure } = marks;
     let mut overlaps: Vec<(f64, usize, usize)> = Vec::new();
-    for (i, a) in boxes.iter().enumerate() {
+    for (i, a) in found.iter().enumerate() {
         overlaps.extend(
             books
                 .iter()
                 .enumerate()
-                .map(|(j, b)| (overlap(*a, *b), i, j))
+                .map(|(j, b)| (overlap(a, b), i, j))
                 .filter(|o| o.0 >= 0.5),
         );
     }
@@ -41,16 +49,15 @@ pub fn score(boxes: &[Rect], books: &[Rect], unsure: &[Rect]) -> Score {
             result.fit.push(fit);
         }
     }
-    let excused = |a: Rect| {
-        unsure
-            .iter()
-            .any(|u| common(a, *u) / area(a).max(1e-6) > 0.5)
+    let excused = |region: &Region| {
+        let shape = corners(region);
+        unsure.iter().any(|u| part_in(&shape, *u) > 0.5)
     };
     result.missed = (0..books.len())
         .filter(|j| result.pairs.iter().all(|p| p.1 != *j))
         .collect();
-    result.wrong = (0..boxes.len())
-        .filter(|&i| result.pairs.iter().all(|p| p.0 != i) && !excused(boxes[i]))
+    result.wrong = (0..found.len())
+        .filter(|&i| result.pairs.iter().all(|p| p.0 != i) && !excused(&found[i]))
         .collect();
     result
 }
@@ -77,28 +84,54 @@ pub fn summary(name: &str, books: usize, results: &[Score]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bookspotter_core::Rect;
 
-    const BOOKS: [Rect; 2] = [[0.0, 0.0, 10.0, 100.0], [10.0, 0.0, 20.0, 100.0]];
+    fn marks(unsure: Vec<Rect>) -> Marks {
+        let books = [[0.0, 0.0, 10.0, 100.0], [10.0, 0.0, 20.0, 100.0]];
+        Marks {
+            books: books.map(Mark::from).to_vec(),
+            unsure,
+        }
+    }
+
+    fn regions(boxes: &[Rect]) -> Vec<Region> {
+        boxes.iter().map(|b| Region::new(*b, vec![])).collect()
+    }
 
     #[test]
     fn each_book_is_found_once_by_the_best_outline() {
-        let boxes = [
+        let found = regions(&[
             [0.0, 0.0, 10.0, 80.0],
             [0.0, 0.0, 10.0, 100.0],
             [200.0, 0.0, 210.0, 100.0],
-        ];
-        let got = score(&boxes, &BOOKS, &[]);
+        ]);
+        let got = score(&found, &marks(vec![]));
         assert_eq!((got.pairs, got.fit), (vec![(1, 0)], vec![1.0]));
         assert_eq!((got.missed, got.wrong), (vec![1], vec![0, 2]));
     }
 
     #[test]
-    fn outlines_in_unclear_areas_are_excused() {
-        let got = score(
-            &[[200.0, 0.0, 210.0, 100.0]],
-            &BOOKS,
-            &[[195.0, 0.0, 300.0, 90.0]],
+    fn a_leaning_book_is_found_only_by_an_outline_that_leans() {
+        let bbox = [0.0, 0.0, 20.0, 200.0];
+        let mark = Mark { bbox, lean: 0.3 };
+        let marks = Marks {
+            books: vec![mark],
+            unsure: vec![],
+        };
+        let mut region = Region::new(mark.round(), vec![]);
+        assert!(
+            score(std::slice::from_ref(&region), &marks)
+                .pairs
+                .is_empty()
         );
+        region.corners = Some(mark.corners());
+        assert_eq!(score(&[region], &marks).pairs, [(0, 0)]);
+    }
+
+    #[test]
+    fn outlines_in_unclear_areas_are_excused() {
+        let found = regions(&[[200.0, 0.0, 210.0, 100.0]]);
+        let got = score(&found, &marks(vec![[195.0, 0.0, 300.0, 90.0]]));
         assert!(got.wrong.is_empty());
     }
 

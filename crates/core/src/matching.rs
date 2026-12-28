@@ -80,7 +80,27 @@ pub fn is_blurb(text: &str) -> bool {
                        soon to be|netflix|million copies|introduction by|foreword by|special edition";
         regex(&format!("(?i){}", phrases.replace('i', "[iİı]")))
     });
-    BLURB.is_match(text)
+    BLURB.is_match(text) || {
+        // Banners are in small letters, which are often misread: "NED YORK TINES BESTBELLER".
+        let run = words(text).concat();
+        [
+            "newyorktimes",
+            "bestseller",
+            "motionpicture",
+            "millioncopies",
+            "barnesnoble",
+        ]
+        .iter()
+        .any(|b| run.chars().count() >= b.len() && fuzz::partial_ratio(b, &run) >= 80.0)
+    }
+}
+
+/// A title without its subtitle, which spines often leave out: what goes before the first colon,
+/// bracket, or dash between spaces. None if there is none.
+pub fn main_title(title: &str) -> Option<&str> {
+    static REST: LazyLock<Regex> = LazyLock::new(|| regex(r"[\s\x1c-\x1f]*(?:[:(\[]|\s[-–—]\s)"));
+    let main = &title[..REST.find(title)?.start()];
+    (!words(main).is_empty()).then_some(main)
 }
 
 pub fn valid_isbn(code: &str) -> bool {
@@ -282,6 +302,14 @@ pub fn score_match(title: &str, authors: &[String], lines: &[Line]) -> f64 {
 pub struct Resemblance {
     /// Similarity of the title, and the author if that is on the book, 0..100.
     pub alike: f64,
+    /// The same, but mostly by `fuzz::misreading`: tells apart books that are about as similar.
+    pub close: f64,
+    /// Similarity of the title by itself and all of the text.
+    pub whole: f64,
+    /// How much of the lettering the book accounts for, 0..1.
+    pub explained: f64,
+    /// Whether only the title without its subtitle fits.
+    pub main: bool,
     /// Whether that is too much for chance.
     pub sure: bool,
     /// Whether it is enough for a guess.
@@ -292,8 +320,35 @@ pub struct Resemblance {
 
 /// Compare a title and its authors with text in which letters were misread, as a whole: single
 /// words can be far off, but a title and an author that both nearly fit are no coincidence. The
-/// fewer letters there are, the better they have to fit. None if they don't resemble the text.
-pub fn resemblance(title: &str, authors: &[String], lines: &[Line]) -> Option<Resemblance> {
+/// fewer letters there are, the better they have to fit. A book with many editions is likelier to be
+/// on a shelf, so it needn't fit quite as well. None if they don't resemble the text.
+pub fn resemblance(
+    title: &str,
+    authors: &[String],
+    editions: f64,
+    lines: &[Line],
+) -> Option<Resemblance> {
+    let whole = resembles(title, authors, editions, lines, 0.0);
+    if whole.is_some_and(|r| r.sure) {
+        return whole;
+    }
+    // Going by less of a title is a little less certain.
+    let main = main_title(title).and_then(|main| resembles(main, authors, editions, lines, 3.0));
+    let main = main.map(|r| Resemblance { main: true, ..r });
+    let rank = |r: &Resemblance| (r.sure, r.likely, r.alike);
+    match (whole, main) {
+        (Some(a), Some(b)) if rank(&a) >= rank(&b) => Some(a),
+        (a, b) => b.or(a),
+    }
+}
+
+fn resembles(
+    title: &str,
+    authors: &[String],
+    editions: f64,
+    lines: &[Line],
+    less: f64,
+) -> Option<Resemblance> {
     const LEAST: f64 = 72.0;
     const NAME: f64 = 64.0; // for a long one: two unrelated names seldom reach 55
     let seen = line_words(lines);
@@ -310,13 +365,28 @@ pub fn resemblance(title: &str, authors: &[String], lines: &[Line]) -> Option<Re
             fuzz::ratio(wanted, seen)
         }
     };
-    let title_fit = within(&wanted, &seen.concat());
     let count = |text: &str| text.chars().count() as f64;
+    // Small words are often left out or in small letters: "NATURE s HUMAN SOUL".
+    let large = |words: &[String]| -> String {
+        let large = words.iter().filter(|w| !is_stopword(w));
+        large.map(String::as_str).collect()
+    };
+    let (large_wanted, large_seen) = (large(&title_words), large(&seen));
+    let mut title_fit = if title_words.len() > 1 {
+        within(&wanted, &seen.concat())
+    } else {
+        // A title of one word has to be all of a word: "Logic" isn't "LOGICOMIX".
+        let words = seen.iter().map(|w| fuzz::ratio(w, &wanted));
+        words.fold(fuzz::ratio(&seen.concat(), &wanted), f64::max)
+    };
+    if count(&large_wanted) >= 10.0 && large_wanted != wanted {
+        title_fit = title_fit.max(within(&large_wanted, &large_seen) - 2.0);
+    }
     if title_fit < LEAST || count(&wanted) < 3.0 {
         return None;
     }
     // A short title has to be a word of its own: "Dune" isn't "DUNEOFTHE".
-    if count(&wanted) < 6.0 && !seen.iter().any(|w| fuzz::ratio(w, &wanted) >= 75.0) {
+    if count(&wanted) < 6.0 && !seen.iter().any(|w| fuzz::ratio(w, &wanted) >= 80.0) {
         return None;
     }
     let near = |w: &String, others: &[String]| others.iter().any(|o| fuzz::ratio(w, o) >= 60.0);
@@ -353,8 +423,15 @@ pub fn resemblance(title: &str, authors: &[String], lines: &[Line]) -> Option<Re
         let least = if count(surname) <= 5.0 { 85.0 } else { 75.0 };
         let whole = if whole >= least { whole } else { 0.0 };
         let full = name.concat();
+        // Many share a first name, so "MICHAEL" alone isn't Michael Burn.
+        let there =
+            fuzz::partial_ratio(surname, &joined) >= 50.0 || count(&full) - count(surname) >= 9.0;
         for (fit, name, in_full) in [
-            (within(&full, &joined), &full, true),
+            (
+                if there { within(&full, &joined) } else { 0.0 },
+                &full,
+                true,
+            ),
             (whole, surname, false),
         ] {
             let letters = count(name);
@@ -385,23 +462,87 @@ pub fn resemblance(title: &str, authors: &[String], lines: &[Line]) -> Option<Re
             };
         }
     }
-    let explained = explained / f64::max(weight, 1e-6);
+    let mut explained = explained / f64::max(weight, 1e-6);
+    if lines.len() == 1 && count(&wanted) >= 8.0 {
+        // Words may have been run together or taken apart in the wrong places.
+        let whole = fuzz::ratio(&wanted, &large_or_all(&seen, &title_words)) / 100.0;
+        explained = explained.max(if whole >= 0.8 { whole } else { 0.0 });
+    }
     let (fit, letters, in_full) = author.unwrap_or_default();
     let all = count(&wanted) + letters;
-    let alike = (title_fit * count(&wanted) + fit * letters) / all;
+    let alike = (title_fit * count(&wanted) + fit * letters) / all - less;
     let telling = title_words.iter().filter(|w| !is_stopword(w)).count();
-    let sure = if author.is_some() {
-        alike >= (102.0 - all).clamp(77.0, 92.0) && explained >= if in_full { 0.5 } else { 0.75 }
+    // Most words of the title have to be there: "OFFICIAL HADES" isn't "Official's Blessing".
+    let run = seen.concat();
+    let absent = title_words.iter().filter(|w| {
+        let best = seen.iter().map(|s| fuzz::ratio(w, s)).fold(0.0, f64::max);
+        count(w) >= 3.0 && !is_stopword(w) && best < 60.0 && fuzz::misreading(w, &run) < 80.0
+    });
+    let absent = absent.map(|w| count(w)).sum::<f64>() / count(&wanted);
+    let ease = (1.6 * (1.0 + editions).ln()).min(8.0);
+    // All of the text, as a longer one is more likely to have part of it be like some title. The
+    // lines may be in another order.
+    let whole = (0..lines.len()).map(|first| {
+        let seen = line_words(&[&lines[first..], &lines[..first]].concat());
+        let all = fuzz::ratio(&wanted, &large_or_all(&seen, &title_words));
+        all.max(fuzz::ratio(&large_wanted, &large(&seen)))
+    });
+    let whole = whole.fold(0.0, f64::max);
+    let misread = if title_words.len() > 1 {
+        // With nothing else on the book, letters left over count against the title too.
+        let like = |wanted: &str, seen: &str| {
+            let there = fuzz::misreading(wanted, seen);
+            if author.is_none() && lines.len() == 1 {
+                there.min(fuzz::misreading(seen, wanted))
+            } else {
+                there
+            }
+        };
+        let all = like(&wanted, &large_or_all(&seen, &title_words));
+        all.max(like(&large_wanted, &large_seen))
     } else {
-        alike >= (102.0 - all).clamp(82.0, 90.0) && all >= 14.0 && telling >= 2 && explained >= 0.85
+        let like = |w: &String| fuzz::misreading(&wanted, w).min(fuzz::misreading(w, &wanted));
+        seen.iter().map(like).fold(0.0, f64::max)
     };
-    let likely = sure || title_fit >= 88.0 && count(&wanted) >= 8.0 && explained >= 0.6;
+    // Unless its start or end was cut off: "PAT BARKER DOUBLEV" is "Double Vision".
+    let ends = |word: Option<&String>| word.map_or(0.0, |w| count(w));
+    let (first, last) = (ends(title_words.first()), ends(title_words.last()));
+    let cut_off = seen.iter().any(|w| {
+        count(w) > first && wanted.starts_with(w.as_str())
+            || count(w) > last && wanted.ends_with(w.as_str())
+    });
+    let need = (102.0 - all).clamp(82.0, 90.0);
+    let sure = absent <= if in_full && cut_off { 0.6 } else { 0.25 }
+        && if author.is_some() {
+            alike >= (102.0 - all).clamp(77.0, 92.0)
+                && explained >= if in_full { 0.5 } else { 0.75 }
+        } else {
+            alike >= need && all >= 14.0 && whole >= need - 3.0 && telling >= 2 && explained >= 0.85
+        };
+    let likely = sure
+        || absent <= 0.25
+            && title_fit - less >= 91.0 - ease
+            && (count(&wanted) >= 8.0 && whole >= if author.is_some() { 60.0 } else { 75.0 }
+                || count(&wanted) >= 5.0 && whole == 100.0)
+            && explained >= 0.6;
     Some(Resemblance {
         alike,
+        close: (alike + misread - less) / 2.0,
+        whole,
+        explained,
+        main: false,
         sure,
         likely,
         author: author.is_some(),
     })
+}
+
+/// The words read without spaces, less the first if it is a small word that the title starts with
+/// too, as `resembles` drops that.
+fn large_or_all(seen: &[String], title_words: &[String]) -> String {
+    let small = |w: &&String| is_stopword(w) && title_words.first() != Some(*w);
+    let skip = usize::from(seen.len() > 1 && seen.first().as_ref().is_some_and(small));
+    seen[skip..].concat()
 }
 
 /// How alike two words are, 0..100, for `likeness`.
@@ -497,7 +638,7 @@ mod tests {
         let fit = |title: &str, author: &str, texts: &[&str]| {
             let lines = texts.iter().enumerate();
             let lines = lines.map(|(i, t)| line(t, 0.0, 50.0 * i as f64, 400.0, 30.0));
-            resemblance(title, &by(author), &lines.collect::<Vec<_>>())
+            resemblance(title, &by(author), 0.0, &lines.collect::<Vec<_>>())
         };
         let sure = |title: &str, author: &str, texts: &[&str]| {
             fit(title, author, texts).is_some_and(|r| r.sure)
@@ -522,6 +663,44 @@ mod tests {
             &["CITY FARMHOUSE STYLF"]
         ));
         assert!(!sure("Farmhouse", "Kim Leggett", &["FARMHOUSF"]));
+        // Titles may miss their subtitle, or their end, but not another word.
+        let tarot = "Meditations on the Tarot: A Journey into Christian Hermeticism";
+        let r = fit(tarot, "Valentin Tomberg", &["MEDITATIONS  TAROT"]).unwrap();
+        assert!(r.sure && r.main);
+        let double = ["PAT BARKER DOUBLEV"];
+        assert!(sure("Double Vision", "Pat Barker", &double));
+        assert!(!sure(
+            "Brave Princess",
+            "Alex Little",
+            &["A Little Princess"]
+        ));
+        // A first name is no author, and part of a word is no title.
+        let michael = ["MICHAEL VEYRICHARD"];
+        assert!(!sure("Mary and Richard", "Michael Burn", &michael));
+        assert!(fit("Logic", "Jc Beall", &["LOGICOMIX"]).is_none_or(|r| !r.likely));
+    }
+
+    #[test]
+    fn misread_banners_are_blurbs() {
+        for text in [
+            "NED YORK TINES BESTBELLER",
+            "A Major Motion Picture",
+            "Barnes & Noble",
+        ] {
+            assert!(is_blurb(text), "{text}");
+        }
+        for text in ["NEW YORK", "The Best of Everything", "Song of Achilles"] {
+            assert!(!is_blurb(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn main_titles() {
+        assert_eq!(main_title("Logicomix: An Epic Search"), Some("Logicomix"));
+        assert_eq!(main_title("Dune (Dune #1)"), Some("Dune"));
+        assert_eq!(main_title("Emma - A Novel"), Some("Emma"));
+        assert_eq!(main_title("Catch-22"), None);
+        assert_eq!(main_title("(Untitled)"), None);
     }
 
     #[test]

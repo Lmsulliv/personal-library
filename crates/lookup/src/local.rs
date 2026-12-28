@@ -29,6 +29,8 @@ use tantivy::{
 use crate::LookupFailed;
 use crate::catalogue::Params;
 use crate::closest::{UNFINISHED, apart, other_ending, slips};
+use crate::several::{Ways, several};
+use crate::vocabulary::Vocabulary;
 
 /// Goes up when an index made by an older version can no longer be used.
 const VERSION: u64 = 2;
@@ -50,11 +52,13 @@ const RARE_IN_PART: u32 = 3;
 const SMALL_PART: u32 = 10_000;
 const SHORTEST: usize = 4;
 /// The most real words to try for a misread one.
-const SPELLINGS: usize = 12;
+const SPELLINGS: usize = 32;
 /// The same for a word that someone typed, for which a fast answer matters more.
 const TYPED: usize = 16;
 /// Books to choose the closest from: this many that have many editions, and this many that needn't.
 const CANDIDATES: usize = 150;
+/// The same for misread words.
+const MISREAD: usize = 150;
 /// If fewer than this have every word typed, books that lack some are looked at too.
 const PLENTY: usize = 60;
 /// A last word with fewer letters than this may become nearly any word.
@@ -205,47 +209,14 @@ pub struct LocalLibrary {
     date: String,
     /// Words in titles and authors that aren't rare, and how many books have them. Listed when
     /// first needed.
-    vocabulary: OnceLock<Vec<(String, u64)>>,
+    vocabulary: OnceLock<Vocabulary>,
+    /// Held while they are listed.
+    listing: Mutex<()>,
     /// What `respelled` found before.
-    spellings: Mutex<HashMap<String, Vec<String>>>,
+    spellings: Mutex<HashMap<String, Weighed>>,
     /// What `near` found before, as each letter typed searches for all the words again.
     near: Mutex<HashMap<(String, bool), Weighed>>,
     helpers: OnceLock<Executor>,
-}
-
-/// A word as it was read, for comparing many others with it.
-struct Spelling {
-    places: HashMap<char, u64>,
-    length: usize,
-}
-
-impl Spelling {
-    /// None for a word that is longer than any real one.
-    fn new(word: &str) -> Option<Spelling> {
-        let mut places = HashMap::new();
-        let length = word.chars().count();
-        for (i, c) in word.chars().enumerate().take(64) {
-            *places.entry(c).or_default() |= 1 << i;
-        }
-        (length < 64).then_some(Spelling { places, length })
-    }
-
-    /// The same as `fuzz::ratio`, or 0 if that is less than `least`.
-    fn ratio(&self, other: &str, least: f64) -> f64 {
-        let length = other.chars().count();
-        let total = (self.length + length) as f64;
-        if 200.0 * self.length.min(length) as f64 / total < least {
-            return 0.0;
-        }
-        let mut row = !0_u64;
-        for c in other.chars() {
-            let used = row & self.places.get(&c).copied().unwrap_or(0);
-            row = row.wrapping_add(used) | (row - used);
-        }
-        let common = (!row & ((1 << self.length) - 1)).count_ones();
-        let ratio = 200.0 * f64::from(common) / total;
-        if ratio < least { 0.0 } else { ratio }
-    }
 }
 
 impl LocalLibrary {
@@ -292,6 +263,7 @@ impl LocalLibrary {
             name: "Open Library",
             date: note["dump"].as_str().unwrap_or_default().into(),
             vocabulary: OnceLock::new(),
+            listing: Mutex::default(),
             spellings: Mutex::default(),
             near: Mutex::default(),
             helpers: OnceLock::new(),
@@ -382,44 +354,46 @@ impl LocalLibrary {
         Some(parts)
     }
 
-    fn vocabulary(&self) -> Result<&[(String, u64)]> {
+    fn vocabulary(&self) -> Result<&Vocabulary> {
+        // Lookups come a few at a time, so without this each would start to list them.
+        let _listing = self.listing.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(words) = self.vocabulary.get() {
             return Ok(words);
         }
-        let mut uses: HashMap<String, u64> = HashMap::new();
-        for segment in self.reader.searcher().segment_readers() {
+        let searcher = self.reader.searcher();
+        let fields = [self.fields.title, self.fields.author].into_iter();
+        let places = fields.flat_map(|f| searcher.segment_readers().iter().map(move |s| (f, s)));
+        let list = |(field, segment): (Field, &SegmentReader)| {
             let least = if segment.max_doc() < SMALL_PART {
                 1
             } else {
                 RARE_IN_PART
             };
-            for field in [self.fields.title, self.fields.author] {
-                let index = segment.inverted_index(field)?;
-                let mut words = index.terms().stream()?;
-                while let Some((word, info)) = words.next() {
-                    // Most are in a book or two, and those would fill the memory.
-                    if info.doc_freq >= least
-                        && let Ok(word) = std::str::from_utf8(word)
-                        && word.chars().count() >= SHORTEST
-                        && is_alpha(word)
-                    {
-                        match uses.get_mut(word) {
-                            Some(count) => *count += u64::from(info.doc_freq),
-                            None => {
-                                uses.insert(word.into(), info.doc_freq.into());
-                            }
-                        }
-                    }
+            let index = segment.inverted_index(field)?;
+            let mut words = index.terms().stream()?;
+            let mut list: Vec<(String, u64)> = Vec::new();
+            while let Some((word, info)) = words.next() {
+                // Most are in a book or two, and those would fill the memory.
+                if info.doc_freq >= least
+                    && let Ok(word) = std::str::from_utf8(word)
+                    && word.chars().count() >= SHORTEST
+                    && is_alpha(word)
+                {
+                    list.push((word.into(), info.doc_freq.into()));
                 }
             }
+            Ok(list)
+        };
+        let mut uses: HashMap<String, u64> = HashMap::new();
+        for (word, count) in self.helpers().map(list, places)?.into_iter().flatten() {
+            *uses.entry(word).or_default() += count;
         }
-        let mut words: Vec<(String, u64)> = uses.into_iter().collect();
-        words.sort();
-        Ok(self.vocabulary.get_or_init(|| words))
+        Ok(self.vocabulary.get_or_init(|| Vocabulary::new(uses)))
     }
 
-    /// Real words that a word may be a misreading of, itself included, the likeliest first.
-    fn respelled(&self, word: &str) -> Result<Vec<String>> {
+    /// Real words that a word may be a misreading of, itself included, the likeliest first, and what
+    /// each should count for.
+    fn respelled(&self, word: &str) -> Result<Weighed> {
         let [word] = &folded(word)[..] else {
             return Ok(Vec::new());
         };
@@ -427,21 +401,32 @@ impl LocalLibrary {
         if let Some(near) = known().get(word) {
             return Ok(near.clone());
         }
-        let Some(spelling) = Spelling::new(word) else {
-            return Ok(Vec::new());
-        };
         // One letter of four, two of six, three of eleven.
-        let least = if spelling.length <= 5 { 74.0 } else { 66.0 };
-        let mut near: Vec<(f64, &String)> = Vec::new();
-        for (other, uses) in self.vocabulary()? {
-            let ratio = spelling.ratio(other, least);
-            if ratio > 0.0 {
-                near.push((ratio + 1.5 * (*uses as f64).ln(), other));
-            }
-        }
-        near.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let near = near.into_iter().take(SPELLINGS);
-        let near: Vec<String> = near.map(|(_, w)| w.clone()).collect();
+        let least = if word.chars().count() <= 5 {
+            74.0
+        } else {
+            66.0
+        };
+        let near = self.vocabulary()?.nearest(word, least, SPELLINGS);
+        let searcher = self.reader.searcher();
+        let books = searcher.num_docs() as f64;
+        // As in `near`, a rare word isn't likelier to be meant than a common one.
+        let rarity = |word: &str| {
+            let uses = self.uses(&searcher, word).unwrap_or(0) as f64;
+            (1.0 + books / (uses + 0.5)).ln()
+        };
+        let near: Vec<(String, f64, f64)> = near
+            .into_iter()
+            .map(|(word, alike)| (rarity(&word), word, alike))
+            .map(|(rarity, word, alike)| (word, alike, rarity))
+            .collect();
+        let least = near.iter().map(|n| n.2).fold(f64::INFINITY, f64::min);
+        let near: Weighed = near
+            .into_iter()
+            .map(|(word, alike, rarity)| {
+                (word, ((alike / 100.0).powi(2) * least / rarity) as Score)
+            })
+            .collect();
         known().insert(word.clone(), near.clone());
         Ok(near)
     }
@@ -449,27 +434,32 @@ impl LocalLibrary {
     /// See `Catalogue::misread`.
     pub(crate) fn misread(&self, words: &[String]) -> Result<Vec<Value>, LookupFailed> {
         let search = || -> Result<Vec<Value>> {
-            let mut wanted: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+            let fields = [self.fields.title, self.fields.author];
+            let mut wanted: Vec<Ways> = Vec::new();
             for word in words {
-                let fields = [self.fields.title, self.fields.author];
                 let spellings = self.respelled(word)?;
-                let terms = spellings
+                let ways = spellings
                     .iter()
-                    .flat_map(|w| fields.map(|f| scored(Term::from_field_text(f, w))));
-                let terms: Vec<Box<dyn Query>> = terms.collect();
-                if !terms.is_empty() {
-                    let any = DisjunctionMaxQuery::new(terms);
-                    wanted.push((Occur::Should, Box::new(any)));
-                }
+                    .flat_map(|(w, n)| fields.map(|f| (Term::from_field_text(f, w), *n)));
+                wanted.push(ways.collect());
             }
-            if wanted.is_empty() {
-                return Ok(Vec::new());
-            }
+            let searcher = self.reader.searcher();
             let least = words.len().min(2);
-            self.best(
-                &BooleanQuery::with_minimum_required_clauses(wanted, least),
-                200,
-            )
+            // Well-known books, and those that fit best, which may be neither.
+            let rankings = [(MISREAD, POPULARITY), (MISREAD, 1.0)];
+            let [famous, others] = several(
+                &searcher,
+                self.helpers(),
+                &wanted,
+                least,
+                rankings,
+                "editions",
+            )?;
+            let places = famous.into_iter().chain(others).map(|(_, place)| place);
+            let mut places: Vec<DocAddress> = places.collect();
+            places.sort();
+            places.dedup();
+            self.answers(&searcher, places)
         };
         search().map_err(|e| self.failed(&e))
     }

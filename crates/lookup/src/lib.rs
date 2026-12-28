@@ -9,6 +9,8 @@ pub mod local;
 pub mod memory;
 mod row;
 pub mod second_look;
+mod several;
+mod vocabulary;
 pub mod web;
 
 #[cfg(test)]

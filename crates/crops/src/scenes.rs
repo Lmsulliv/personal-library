@@ -5,6 +5,7 @@ use std::f64::consts::PI;
 use anyhow::Result;
 use bookspotter_core::Rect;
 use bookspotter_core::grouping::area;
+use bookspotter_core::marks::Mark;
 use opencv::core::{self, Mat, Point, Scalar, Size, Vector};
 use opencv::prelude::*;
 use opencv::{imgcodecs, imgproc};
@@ -16,14 +17,14 @@ use crate::{SCENE, SIZE};
 pub struct Photo {
     pub image: Mat,
     longest: f64,
-    pub books: Vec<Rect>,
+    pub books: Vec<Mark>,
     unsure: Vec<Rect>,
     /// Smaller copies and their zoom, so that shrinking stays smooth.
     levels: Vec<(f64, Mat)>,
 }
 
 impl Photo {
-    pub fn new(image: Mat, books: Vec<Rect>, unsure: Vec<Rect>) -> Result<Photo> {
+    pub fn new(image: Mat, books: Vec<Mark>, unsure: Vec<Rect>) -> Result<Photo> {
         let longest = f64::from(image.rows().max(image.cols()));
         let mut levels = Vec::new();
         for times in [1.0, 1.4, 2.0, 2.8, 4.0, 5.6, 8.0] {
@@ -177,21 +178,28 @@ impl Cut {
     }
 
     /// A box as it lies in the piece.
-    pub fn place(&self, [x1, y1, x2, y2]: Rect) -> Rect {
+    pub fn place(&self, bbox: Rect) -> Rect {
+        self.show(&Mark::from(bbox)).0
+    }
+
+    /// A book's box in the piece, and the degrees that the book still leans there.
+    pub fn show(&self, book: &Mark) -> (Rect, f64) {
         let (m, shift) = self.matrix();
-        let corners = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]].map(|p| {
+        let corners = book.corners().map(|p| {
             let [x, y] = apply(m, p);
             [x + shift[0], y + shift[1]]
         });
+        // Seen in a mirror it leans the other way.
+        let lean = book.lean.to_degrees() * if self.mirror { -1.0 } else { 1.0 } + self.tilt;
         let middle = [0, 1].map(|i| corners.iter().map(|c| c[i]).sum::<f64>() / 4.0);
-        let level = rotation(-self.tilt);
+        let level = rotation(-lean);
         let straight = corners.map(|[x, y]| {
             let [x, y] = apply(level, [x - middle[0], y - middle[1]]);
             [x + middle[0], y + middle[1]]
         });
-        // A tilt makes the upright box of a thin book much too wide: go halfway.
+        // A lean makes the upright box of a thin book much too wide: go halfway.
         let (a, b) = (around(&corners), around(&straight));
-        [0, 1, 2, 3].map(|i| (a[i] + b[i]) / 2.0)
+        ([0, 1, 2, 3].map(|i| (a[i] + b[i]) / 2.0), lean)
     }
 }
 
@@ -221,8 +229,25 @@ pub fn visible(books: &[Rect], unsure: &[Rect]) -> (Vec<Rect>, Vec<Rect>) {
     (keep, ignore)
 }
 
+/// Some photo; more often one with many books, as there is more to learn from it.
+fn some_photo<'a>(photos: &'a [Photo], rng: &mut Chance) -> &'a Photo {
+    let weight = |p: &Photo| (p.books.len() as f64).sqrt();
+    let mut left = rng.uniform(0.0, photos.iter().map(weight).sum());
+    for photo in photos {
+        left -= weight(photo);
+        if left < 0.0 {
+            return photo;
+        }
+    }
+    &photos[photos.len() - 1]
+}
+
+/// Degrees that a book may lean for the detector to be asked for it. The reader turns pictures
+/// until the books on them are about straight.
+const MOST_LEAN: f64 = 6.0;
+
 pub fn from_photo(photos: &[Photo], rng: &mut Chance) -> Result<Crop> {
-    let photo = rng.pick(photos);
+    let photo = some_photo(photos, rng);
     let largest = if photo.longest >= 4000.0 {
         6.0
     } else {
@@ -236,17 +261,24 @@ pub fn from_photo(photos: &[Photo], rng: &mut Chance) -> Result<Crop> {
         .iter()
         .find(|l| l.0 >= zoom * 0.99)
         .unwrap_or(last);
-    let centre = if rng.of(0.12) {
-        [
+    let mirror = rng.of(0.35);
+    let (centre, lean) = if rng.of(0.12) {
+        let anywhere = [
             rng.uniform(0.0, photo.image.cols().into()),
             rng.uniform(0.0, photo.image.rows().into()),
-        ]
+        ];
+        (anywhere, 0.0)
     } else {
-        let [x1, y1, x2, y2] = *rng.pick(&photo.books);
-        [
+        let book = rng.pick(&photo.books);
+        let [x1, y1, x2, y2] = book.round();
+        let near = [
             rng.uniform(x1, x2) + rng.normal(0.0, 90.0) / zoom,
             rng.uniform(y1, y2) + rng.normal(0.0, 90.0) / zoom,
-        ]
+        ];
+        (
+            near,
+            book.lean.to_degrees() * if mirror { -1.0 } else { 1.0 },
+        )
     };
     let cut = Cut {
         centre: centre.map(|v| v * level),
@@ -256,17 +288,29 @@ pub fn from_photo(photos: &[Photo], rng: &mut Chance) -> Result<Crop> {
         } else {
             0.0
         },
-        tilt: rng.normal(0.0, 1.2),
-        mirror: rng.of(0.35),
+        // A leaning book is turned straight, as it is for the reader.
+        tilt: rng.normal(0.0, 1.2) - lean,
+        mirror,
         stretch: rng.uniform(-0.2, 0.2).exp(),
     };
-    let moved = |boxes: &[Rect]| {
-        boxes
-            .iter()
-            .map(|b| cut.place(b.map(|v| v * level)))
-            .collect::<Vec<_>>()
-    };
-    let (books, ignore) = visible(&moved(&photo.books), &moved(&photo.unsure));
+    let mut unsure: Vec<Rect> = photo
+        .unsure
+        .iter()
+        .map(|b| cut.place(b.map(|v| v * level)))
+        .collect();
+    let mut books = Vec::new();
+    for book in &photo.books {
+        let bbox = book.bbox.map(|v| v * level);
+        let (bbox, lean) = cut.show(&Mark { bbox, ..*book });
+        // Upright boxes round books that lean more say little about them.
+        if lean.abs() < MOST_LEAN {
+            &mut books
+        } else {
+            &mut unsure
+        }
+        .push(bbox);
+    }
+    let (books, ignore) = visible(&books, &unsure);
     Ok(Crop {
         image: cut.picture(image)?,
         books,
@@ -622,6 +666,25 @@ mod tests {
     }
 
     #[test]
+    fn a_leaning_book_can_be_turned_straight() {
+        let book = Mark {
+            bbox: [90.0, 170.0, 110.0, 230.0],
+            lean: 15.0_f64.to_radians(),
+        };
+        for mirror in [false, true] {
+            let tilt = if mirror { 15.0 } else { -15.0 };
+            let cut = Cut {
+                tilt,
+                ..cut(0.0, mirror)
+            };
+            let (bbox, lean) = cut.show(&book);
+            assert!(lean.abs() < 1e-9);
+            close(bbox, [204.0, 164.0, 244.0, 284.0]);
+        }
+        assert!((cut(0.0, true).show(&book).1 + 15.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn cut_off_books_are_ignored_or_left_out() {
         let edge = f64::from(SIZE);
         let books = [
@@ -655,6 +718,7 @@ mod tests {
             .iter()
             .map(|b| Sample { photo: 0, bbox: *b })
             .collect();
+        let books = books.into_iter().map(Mark::from).collect();
         let photos = [Photo::new(image, books, vec![[0.0, 500.0, 300.0, 800.0]]).unwrap()];
         for _ in 0..12 {
             for crop in [

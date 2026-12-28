@@ -111,6 +111,41 @@ pub fn partial_ratio(a: &str, b: &str) -> f64 {
     }
 }
 
+/// Letters that are often read for each other, as they look alike in print.
+const LOOKALIKES: [&str; 40] = [
+    "ao", "ae", "bd", "bh", "br", "bw", "ce", "cg", "co", "do", "dw", "ef", "el", "eo", "er", "fp",
+    "ft", "gh", "go", "gq", "hk", "hn", "ij", "il", "it", "jl", "kr", "kx", "lt", "mn", "mw", "nr",
+    "ns", "nu", "oq", "pr", "sz", "uv", "vw", "vy",
+];
+
+/// How well a title fits some part of a text, 0..100, for letters misread by a camera. There one
+/// letter is mostly taken for another that looks like it, and seldom left out: "EMERGY" is
+/// "Energy" rather than "Emergency", which is as far from it for `ratio`.
+pub fn misreading(title: &str, text: &str) -> f64 {
+    let (title, text): (Vec<char>, Vec<char>) = (title.chars().collect(), text.chars().collect());
+    if title.is_empty() {
+        return 0.0;
+    }
+    // The cost of each start of the title, ending at each place of the text. It may start and end
+    // anywhere there.
+    let mut row = vec![0.0; text.len() + 1];
+    for (i, &t) in title.iter().enumerate() {
+        let mut next = vec![(i + 1) as f64];
+        for (j, &c) in text.iter().enumerate() {
+            let alike = |pair: &str| pair.contains(t) && pair.contains(c);
+            let swap = match t == c {
+                true => 0.0,
+                false if LOOKALIKES.iter().any(|p| alike(p)) => 0.5,
+                false => 1.0,
+            };
+            next.push(f64::min(row[j] + swap, f64::min(row[j + 1], next[j]) + 1.0));
+        }
+        row = next;
+    }
+    let least = row.into_iter().fold(f64::INFINITY, f64::min);
+    100.0 * (1.0 - least / title.len() as f64)
+}
+
 /// `rapidfuzz.fuzz.token_sort_ratio`
 pub fn token_sort_ratio(a: &str, b: &str) -> f64 {
     let sorted = |text: &str| {
@@ -140,6 +175,20 @@ mod tests {
             token_sort_ratio("fuzzy wuzzy was a bear", "wuzzy fuzzy was a bear"),
             100.0
         );
+    }
+
+    #[test]
+    fn letters_that_look_alike_are_nearer() {
+        let nearer = |a, b, text| assert!(misreading(a, text) > misreading(b, text), "{text}");
+        nearer("energymedicine", "emergencymedicine", "emergymedicine");
+        nearer("demonslayer", "demonslaver", "demonslayer");
+        nearer("convalescent", "coalescent", "comvalescent");
+        assert_eq!(
+            misreading("demonslayer", "demonslaver"),
+            100.0 * (1.0 - 0.5 / 11.0)
+        );
+        assert_eq!(misreading("dune", "xxdunexx"), 100.0);
+        assert_eq!((misreading("", "a"), misreading("a", "")), (0.0, 0.0));
     }
 
     #[test]

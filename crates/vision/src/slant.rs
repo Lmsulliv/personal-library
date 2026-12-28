@@ -4,8 +4,10 @@
 //! told apart. So for each way that lettering leans, the part of the photo with that lettering is
 //! turned until it is straight, and books are looked for there as anywhere else.
 
+use std::cmp::Ordering;
+
 use anyhow::Result;
-use bookspotter_core::grouping::{area, in_line};
+use bookspotter_core::grouping::{area, in_line, shared};
 use bookspotter_core::{Line, Quad, Rect, Region, STRAIGHT, around, turned};
 use opencv::core::{BORDER_CONSTANT, Mat, Point2f, Scalar, Size, Vector};
 use opencv::{imgproc, prelude::*};
@@ -14,6 +16,8 @@ use opencv::{imgproc, prelude::*};
 const SPREAD: f64 = 0.1;
 /// Books share more than this part of the smaller one only if they are the same book.
 const SAME: f64 = 0.4;
+/// The same for two books that both have text, which may be a thin book before a larger one.
+const SAME_TEXT: f64 = 0.65;
 
 /// Whether a line is long enough to tell how its book leans, if at all.
 fn telling(line: &Line) -> bool {
@@ -271,8 +275,11 @@ fn vouch(boxes: &[Rect], mut sound: Vec<bool>) -> Vec<bool> {
     }
 }
 
-/// The books found on all views, each once. Those with text come first. Of the others, the
-/// smallest do, as a box is tightest if the book is straight in it.
+/// The books found on all views, each once.
+///
+/// Those with text come first. If two views read the same book, its text goes on the outline that
+/// leans as the text does. Of the books without text the smallest come first, as a box is
+/// tightest if the book is straight in it.
 pub fn distinct(views: Vec<Vec<Region>>) -> Result<Vec<Region>> {
     let mut all: Vec<(usize, Region)> = views
         .into_iter()
@@ -288,19 +295,62 @@ pub fn distinct(views: Vec<Vec<Region>>) -> Result<Vec<Region>> {
     };
     all.sort_by(|(_, a), (_, b)| size(a).total_cmp(&size(b)));
     let mut kept: Vec<(usize, Region)> = Vec::new();
-    for (v, region) in all {
-        let mut repeat = false;
-        for (other, seen) in &kept {
-            if *other != v && region.lines.is_empty() && !repeat {
-                repeat = overlap(&region, seen)? > SAME;
+    for (v, mut region) in all {
+        let least = if region.lines.is_empty() {
+            SAME
+        } else {
+            SAME_TEXT
+        };
+        let mut twin = None;
+        for (i, (other, seen)) in kept.iter().enumerate() {
+            if *other != v && twin.is_none() && overlap(&region, seen)? > least {
+                twin = Some(i);
             }
         }
-        if !repeat {
+        let Some(twin) = twin else {
             kept.push((v, region));
+            continue;
+        };
+        if region.lines.is_empty() {
+            continue;
         }
+        let seen = &mut kept[twin];
+        if astray(&region, &seen.1) < astray(&seen.1, &region) {
+            std::mem::swap(&mut seen.1, &mut region);
+            seen.0 = v;
+        }
+        // Each view may have read a part.
+        for line in region.lines {
+            let known = |l: &Line| shared(l.bbox, line.bbox) > 0.5;
+            if !seen.1.lines.iter().any(known) {
+                seen.1.lines.push(line);
+            }
+        }
+        let place = |l: &Line| [l.bbox[1], l.bbox[0]];
+        seen.1
+            .lines
+            .sort_by(|a, b| place(a).partial_cmp(&place(b)).unwrap_or(Ordering::Equal));
     }
     kept.sort_by_key(|(v, _)| *v);
     Ok(kept.into_iter().map(|(_, r)| r).collect())
+}
+
+/// How far an outline's lean is from that of the text on it and on another outline of the same
+/// book, by letter.
+fn astray(region: &Region, other: &Region) -> f64 {
+    let lines = region.lines.iter().chain(&other.lines);
+    let (mut off, mut letters) = (0.0, 0.0);
+    for line in lines.filter(|l| telling(l)) {
+        let count = line.text.chars().count() as f64;
+        off += count * (line.tilt() - region.lean).abs();
+        letters += count;
+    }
+    // Without a clear sign of either, books stand straight.
+    if letters == 0.0 {
+        region.lean.abs()
+    } else {
+        off / letters + 0.1 * region.lean.abs()
+    }
 }
 
 /// Area that two outlines have in common, as a part of the smaller one.
@@ -414,5 +464,26 @@ mod tests {
         let found = distinct(views).unwrap();
         let starts: Vec<f64> = found.iter().map(|r| r.bbox[0]).collect();
         assert_eq!(starts, [200.0, 0.0]);
+    }
+
+    #[test]
+    fn text_read_on_two_views_goes_to_the_outline_that_leans_with_it() {
+        let mark = |lean: f64, lines: Vec<Line>| {
+            let bbox = [0.0, 0.0, 60.0, 400.0];
+            let corners = turned(bbox, lean);
+            let mut region = Region::new(around(&corners), lines);
+            (region.corners, region.lean) = (Some(corners), lean);
+            region
+        };
+        let straight = mark(0.0, vec![title("PERSUASION", [30.0, 300.0], 0.1)]);
+        let leaning = mark(0.1, vec![title("MIDDLEMARCH", [40.0, 20.0], 0.1)]);
+        for views in [
+            [vec![straight.clone()], vec![leaning.clone()]],
+            [vec![leaning], vec![straight]],
+        ] {
+            let found = distinct(views.to_vec()).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!((found[0].lean, found[0].lines.len()), (0.1, 2));
+        }
     }
 }

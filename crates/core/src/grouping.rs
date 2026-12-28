@@ -564,6 +564,33 @@ fn slim(b: Rect) -> bool {
     b[2] - b[0] <= 0.3 * (b[3] - b[1])
 }
 
+/// Whether text without a box is where a book could be: touching one, beside a spine and level
+/// with it, or written across a cover that stands on the same shelf. In a photo of a bookcase,
+/// other text is on a poster or a label; in one of covers alone it may be on one more cover.
+fn among(text: Rect, books: &[Rect]) -> bool {
+    let spine = |b: &Rect| {
+        let (w, h) = (b[2] - b[0], b[3] - b[1]);
+        w.max(h) > 1.5 * w.min(h)
+    };
+    // Next to a spine, level with it, no further away than `reach` of its thickness and length.
+    let near = |b: &Rect, across: usize, reach: [f64; 2]| {
+        let along = 1 - across;
+        let (thick, length) = (b[across + 2] - b[across], b[along + 2] - b[along]);
+        let level = text[along + 2].min(b[along + 2]) - text[along].max(b[along]);
+        let gap = (text[across] - b[across + 2]).max(b[across] - text[across + 2]);
+        length > 1.5 * thick
+            && level > 0.7 * (text[along + 2] - text[along])
+            && gap < reach[0] * thick + reach[1] * length
+    };
+    let flat = text[2] - text[0] > text[3] - text[1];
+    !books.iter().any(spine)
+        || books.iter().any(|b| {
+            common(text, *b) > 0.0
+                || near(b, usize::from(flat), [1.5, 0.0])
+                || (flat && near(b, 0, [0.0, 0.8]))
+        })
+}
+
 /// Assign text to detected books; cluster whatever falls outside them.
 pub fn group_lines(lines: Vec<Line>, boxes: Vec<Rect>) -> Vec<Region> {
     let mut inside: Vec<(usize, Vec<Line>)> = Vec::new(); // in order of their first line
@@ -639,7 +666,12 @@ pub fn group_lines(lines: Vec<Line>, boxes: Vec<Rect>) -> Vec<Region> {
                     None => homes.push((i, Region::new(boxes[i], cluster))),
                 }
             }
-            _ => regions.push(Region::new(bounds(&cluster), cluster)),
+            _ => {
+                let around = bounds(&cluster);
+                if among(around, &boxes) {
+                    regions.push(Region::new(around, cluster));
+                }
+            }
         }
     }
     regions.extend(homes.into_iter().map(|(_, region)| region));
@@ -910,6 +942,19 @@ mod tests {
             line("J.R.R. TOLKIEN", 305.0, 546.0, 399.0, 66.0),
         ];
         assert_eq!(texts(&lines, &[]), [["HOBBIT", "J.R.R. TOLKIEN"]]);
+    }
+
+    #[test]
+    fn text_away_from_all_books_is_dropped() {
+        let shelf = [[100.0, 100.0, 140.0, 400.0], [140.0, 100.0, 180.0, 400.0]];
+        let kept = |text| !texts(&[text], &shelf).concat().is_empty();
+        // on a cover further along the shelf, on a poster, and on a label under the shelf
+        assert!(kept(line("EMINENCE", 300.0, 300.0, 120.0, 30.0)));
+        assert!(!kept(line("METALLICA", 700.0, 300.0, 120.0, 30.0)));
+        assert!(!kept(line("EPSON", 100.0, 500.0, 120.0, 30.0)));
+        // on a spine beside them, and too far along
+        assert!(kept(line("PERSUASION", 190.0, 150.0, 20.0, 200.0)));
+        assert!(!kept(line("PERSUASION", 400.0, 150.0, 20.0, 200.0)));
     }
 
     #[test]

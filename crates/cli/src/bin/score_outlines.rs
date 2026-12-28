@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use bookspotter::score::{HEADING, Score, score, summary};
 use bookspotter::{project_dir, trained_model};
-use bookspotter_core::Rect;
+use bookspotter_core::marks::Marks;
+use bookspotter_core::{Quad, Rect, Region, turned};
 use bookspotter_vision::{Reader, images};
 use clap::Parser;
 use opencv::core::{Mat, Point, Scalar, Vector};
 use opencv::prelude::*;
 use opencv::{imgcodecs, imgproc};
-use serde::Deserialize;
 
 /// Score book outlines against hand-marked photos.
 #[derive(Parser)]
@@ -34,12 +34,6 @@ struct Args {
     /// only photos whose names start with this
     #[arg(value_name = "NAME")]
     photos: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct Marks {
-    books: Vec<Rect>,
-    unsure: Vec<Rect>,
 }
 
 fn main() -> Result<()> {
@@ -67,8 +61,8 @@ fn main() -> Result<()> {
             continue;
         };
         let mut image = images::load_image(&path.to_string_lossy())?;
-        let boxes: Vec<Rect> = reader.read(&image, true)?.iter().map(|r| r.bbox).collect();
-        let result = score(&boxes, &marks.books, &marks.unsure);
+        let found = reader.read(&image, true)?;
+        let result = score(&found, &marks);
         total += marks.books.len();
         let short: String = name.chars().take(12).collect();
         println!(
@@ -76,7 +70,7 @@ fn main() -> Result<()> {
             summary(&short, marks.books.len(), std::slice::from_ref(&result))
         );
         if let Some(folder) = &args.annotate {
-            draw(&mut image, &boxes, &marks.books, &result)?;
+            draw(&mut image, &found, &marks, &result)?;
             std::fs::create_dir_all(folder)?;
             let stem = Path::new(&name)
                 .file_stem()
@@ -87,6 +81,7 @@ fn main() -> Result<()> {
             ensure!(done, "could not write {}", target.display());
         }
         results.push(result);
+        let boxes: Vec<Rect> = found.iter().map(|r| r.bbox).collect();
         outlines.insert(name, boxes);
     }
     if results.len() > 1 {
@@ -98,25 +93,30 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn draw(image: &mut Mat, boxes: &[Rect], books: &[Rect], result: &Score) -> Result<()> {
+fn draw(image: &mut Mat, regions: &[Region], marks: &Marks, result: &Score) -> Result<()> {
     let thick =
         ((f64::from(image.rows().max(image.cols())) / 900.0).round_ties_even() as i32).max(1);
+    let corners = |i: usize| -> Quad {
+        let region = &regions[i];
+        region.corners.unwrap_or_else(|| turned(region.bbox, 0.0))
+    };
     let found = result
         .pairs
         .iter()
-        .map(|p| (boxes[p.0], Scalar::new(60.0, 200.0, 60.0, 0.0)));
+        .map(|p| (corners(p.0), Scalar::new(60.0, 200.0, 60.0, 0.0)));
     let wrong = result
         .wrong
         .iter()
-        .map(|&i| (boxes[i], Scalar::new(0.0, 140.0, 255.0, 0.0)));
+        .map(|&i| (corners(i), Scalar::new(0.0, 140.0, 255.0, 0.0)));
     let missed = result
         .missed
         .iter()
-        .map(|&j| (books[j], Scalar::new(0.0, 0.0, 255.0, 0.0)));
-    for (bbox, colour) in found.chain(wrong).chain(missed) {
-        let [x1, y1, x2, y2] = bbox.map(|v| v as i32);
-        let (from, to) = (Point::new(x1, y1), Point::new(x2, y2));
-        imgproc::rectangle_points(image, from, to, colour, thick, imgproc::LINE_8, 0)?;
+        .map(|&j| (marks.books[j].corners(), Scalar::new(0.0, 0.0, 255.0, 0.0)));
+    for (outline, colour) in found.chain(wrong).chain(missed) {
+        let corners = outline.map(|[x, y]| Point::new(x as i32, y as i32));
+        for (from, to) in (0..4).map(|i| (corners[i], corners[(i + 1) % 4])) {
+            imgproc::line(image, from, to, colour, thick, imgproc::LINE_8, 0)?;
+        }
     }
     Ok(())
 }

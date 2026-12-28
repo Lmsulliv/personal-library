@@ -6,6 +6,7 @@ mod guessing;
 mod hardcover_copy;
 mod identifying;
 mod local;
+mod misreading;
 mod network;
 mod remembering;
 mod support;
