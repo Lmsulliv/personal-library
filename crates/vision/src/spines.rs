@@ -1,6 +1,10 @@
 //! Reading each spine by itself: laid level, made one size, and packed on sheets with others.
 //!
 //! Small lettering between busy neighbours is often lost in a view of a whole shelf.
+//!
+//! Many spines have the title down them and the author, volume or publisher across. A standing spine
+//! is therefore packed laid level for the one, and as it stands for the other: small, and enlarged on
+//! sheets of their own.
 
 use anyhow::Result;
 use bookspotter_core::Region;
@@ -17,6 +21,9 @@ type Quad = [[f64; 2]; 4];
 
 /// How thick spines are made. The reading network takes lines 48 pixels high.
 const THICK: f64 = 48.0;
+/// The same for a closer look at words across a standing spine. They have to fit in its thickness, so
+/// their letters are much smaller than that.
+const ACROSS: f64 = 96.0;
 /// Covers and other shapes less long than this are read well enough in the photo.
 const LONG: f64 = 2.0;
 const MOST_ZOOM: f64 = 6.0;
@@ -34,6 +41,20 @@ struct Strip {
     image: Mat,
     /// Its corners in the photo.
     from: Quad,
+    pose: Pose,
+}
+
+/// How a spine is put on a sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pose {
+    /// A standing one, laid level.
+    Laid,
+    /// A standing one, as it stands.
+    Standing,
+    /// The same, enlarged.
+    Enlarged,
+    /// One that lies flat, as it lies.
+    Flat,
 }
 
 /// Where on a sheet a spine is, and how to get from there to the photo.
@@ -41,6 +62,7 @@ struct Place {
     region: usize,
     on: Pixels,
     back: Mat,
+    pose: Pose,
 }
 
 pub struct Sheet {
@@ -71,10 +93,22 @@ impl Sheet {
         Ok(Some((i, out)))
     }
 
+    /// How the spine at a place was put there.
+    pub fn pose(&self, place: usize) -> Pose {
+        self.places[place].pose
+    }
+
     /// The region whose spine is at a place.
     pub fn region(&self, place: usize) -> usize {
         self.places[place].region
     }
+}
+
+/// Whether text stands on end, so that it is turned on its side to be read. That can come out upside
+/// down, and is then read as other letters.
+pub fn on_end([a, b, c, d]: Quad) -> bool {
+    let side = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+    side(a, d).max(side(b, c)) >= 1.5 * side(a, b).max(side(c, d))
 }
 
 fn point([x, y]: [f64; 2]) -> Point2f {
@@ -83,7 +117,7 @@ fn point([x, y]: [f64; 2]) -> Point2f {
 
 /// Every spine among the regions, on as few sheets as will hold them.
 pub fn sheets(image: &Mat, regions: &[Region]) -> Result<Vec<Sheet>> {
-    let mut strips = Vec::new();
+    let (mut strips, mut enlarged) = (Vec::new(), Vec::new());
     for (i, region) in regions.iter().enumerate() {
         let [x1, y1, x2, y2] = region.bbox;
         let quad = region
@@ -102,11 +136,16 @@ pub fn sheets(image: &Mat, regions: &[Region]) -> Result<Vec<Sheet>> {
         if high > wide {
             // Level for a title that runs down the spine, and as it stands for one across it.
             let [a, b, c, d] = quad;
-            strips.push(strip(image, i, [b, c, d, a], high, wide)?);
+            strips.push(strip(image, i, [b, c, d, a], [high, wide], Pose::Laid)?);
+            strips.push(strip(image, i, quad, [wide, high], Pose::Standing)?);
+            enlarged.push(strip(image, i, quad, [wide, high], Pose::Enlarged)?);
+        } else {
+            strips.push(strip(image, i, quad, [wide, high], Pose::Flat)?);
         }
-        strips.push(strip(image, i, quad, wide, high)?);
     }
-    pack(strips)
+    let mut sheets = pack(strips)?;
+    sheets.extend(pack(enlarged)?);
+    Ok(sheets)
 }
 
 /// Move each corner outwards along both of its sides.
@@ -124,9 +163,20 @@ fn grown(quad: Quad, by: f64) -> Quad {
 }
 
 /// Cut out a spine that is about `wide` by `high`, and make it the wanted size.
-fn strip(image: &Mat, region: usize, from: Quad, wide: f64, high: f64) -> Result<Strip> {
+fn strip(
+    image: &Mat,
+    region: usize,
+    from: Quad,
+    [wide, high]: [f64; 2],
+    pose: Pose,
+) -> Result<Strip> {
     let most = f64::from(SHEET - 2 * GAP);
-    let zoom = (THICK / wide.min(high))
+    let thick = if pose == Pose::Enlarged {
+        ACROSS
+    } else {
+        THICK
+    };
+    let zoom = (thick / wide.min(high))
         .min(MOST_ZOOM)
         .min(most / wide.max(high));
     let size = |by: f64| {
@@ -156,6 +206,7 @@ fn strip(image: &Mat, region: usize, from: Quad, wide: f64, high: f64) -> Result
         region,
         image: flat,
         from,
+        pose,
     })
 }
 
@@ -206,6 +257,7 @@ fn sheet(spots: Vec<(Strip, i32, i32)>) -> Result<Sheet> {
             region: strip.region,
             on,
             back: imgproc::get_perspective_transform_def(&rectangle(size, x, y), &from)?,
+            pose: strip.pose,
         });
     }
     Ok(Sheet { image, places })
@@ -291,7 +343,8 @@ mod tests {
             [80.0, 495.0],
         ]);
         let sheets = sheets(&image, &[upright(300.0, 50.0, 30.0, 300.0), leaning]).unwrap();
-        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets.len(), 2); // the second for the enlarged ones
+        assert!(sheets[1].places.iter().all(|p| p.pose == Pose::Enlarged));
         let sheet = &sheets[0];
         let shapes: Vec<_> = (sheet.places.iter())
             .filter(|p| p.region == 1)
@@ -321,6 +374,20 @@ mod tests {
     }
 
     #[test]
+    fn text_taller_than_wide_stands_on_end() {
+        let text = |w: f64, h: f64| {
+            [
+                [5.0, 5.0],
+                [5.0 + w, 5.0],
+                [5.0 + w, 5.0 + h],
+                [5.0, 5.0 + h],
+            ]
+        };
+        assert!(on_end(text(20.0, 80.0)) && on_end(text(20.0, 30.0)));
+        assert!(!on_end(text(80.0, 20.0)) && !on_end(text(20.0, 25.0)));
+    }
+
+    #[test]
     fn every_spine_gets_its_own_place_and_covers_get_none() {
         let mut regions: Vec<Region> = (0..150)
             .map(|i| upright(f64::from(i) * 20.0, 10.0, 18.0, 400.0))
@@ -335,13 +402,15 @@ mod tests {
             assert!(sheet.image.cols() == SHEET && (LOWEST..=SHEET).contains(&sheet.image.rows()));
             for (i, p) in sheet.places.iter().enumerate() {
                 count[p.region] += 1;
-                assert_eq!(p.on.width.min(p.on.height), 48);
+                let enlarged = p.pose == Pose::Enlarged;
+                let thick = if enlarged { 68 } else { 48 }; // as long as fits on a sheet
+                assert_eq!(p.on.width.min(p.on.height), thick);
                 assert!(p.on.x + p.on.width < SHEET && p.on.y + p.on.height < sheet.image.rows());
                 let apart = |q: &Place| (p.on & q.on).area() == 0;
                 assert!(sheet.places[..i].iter().all(apart));
             }
         }
-        assert!(count[..150].iter().all(|&n| n == 2));
+        assert!(count[..150].iter().all(|&n| n == 3));
         assert_eq!(count[150..], [1, 0, 0]);
     }
 

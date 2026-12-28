@@ -24,7 +24,7 @@ use crate::files::ocr_models;
 use crate::outlines::{fit_outlines, split_sets};
 use crate::pixels::{blur, part, scale, straight};
 use crate::slant::{View, best_views, distinct, in_place, leans};
-use crate::spines;
+use crate::spines::{self, Pose, on_end};
 
 /// Reads text with the medium networks where detail is wanted, else with the small ones, which
 /// keep up with video. Each is loaded when first needed: many scans need only one.
@@ -227,28 +227,38 @@ impl Reader {
         scored: &[(Line, f64)],
     ) -> Result<()> {
         let mut found: Vec<Vec<(Line, f64)>> = vec![Vec::new(); regions.len()];
+        let mut spare = found.clone();
         let mut marks: Vec<Vec<String>> = vec![Vec::new(); regions.len()];
         let ocr = self.text.get(true)?;
         for sheet in spines::sheets(image, regions)? {
             // By place, so that letters of different books aren't joined to words.
-            let mut places: BTreeMap<usize, Vec<Reading>> = BTreeMap::new();
+            // Text that stands on end on an enlarged spine is read better from the one laid level,
+            // and only helps out where that has nothing.
+            let mut places: BTreeMap<(usize, bool), Vec<Reading>> = BTreeMap::new();
             for reading in ocr.read(&sheet.image)? {
                 if let Some((place, quad)) = sheet.locate(reading.quad)? {
-                    let there = places.entry(place).or_default();
+                    let pose = sheet.pose(place);
+                    let across = on_end(reading.quad);
+                    if across && pose == Pose::Laid {
+                        continue; // as likely as not upside down
+                    }
+                    let astray = across && pose == Pose::Enlarged;
+                    let there = places.entry((place, astray)).or_default();
                     there.push(Reading { quad, ..reading });
                 }
             }
-            for (place, readings) in places {
+            for ((place, astray), readings) in places {
                 let region = sheet.region(place);
                 marks[region].extend(readings.iter().filter_map(mark));
-                found[region].extend(sound(readings));
+                let lines = if astray { &mut spare } else { &mut found };
+                lines[region].extend(sound(readings));
             }
         }
         for (region, marks) in regions.iter_mut().zip(marks) {
             region.marks = marks;
         }
-        for (region, again) in regions.iter_mut().zip(found) {
-            if again.is_empty() {
+        for ((region, again), spare) in regions.iter_mut().zip(found).zip(spare) {
+            if again.is_empty() && spare.is_empty() {
                 continue;
             }
             let score = |line: &Line| scored.iter().find(|(l, _)| l == line).map_or(1.0, |s| s.1);
@@ -257,7 +267,7 @@ impl Reader {
                 let score = score(&l);
                 (l, score)
             });
-            region.lines = reread(before.collect(), again);
+            region.lines = reread(before.collect(), again, spare);
         }
         Ok(())
     }
@@ -644,6 +654,38 @@ mod tests {
             "{line:?}"
         );
         assert_eq!(regions[1].lines, [other]);
+    }
+
+    /// A title down a drawn spine and its author across, with the real models if they are here.
+    #[test]
+    fn spine_is_read_both_ways() {
+        let Some((trained, models)) = models() else {
+            return;
+        };
+        let navy = Scalar::new(90.0, 40.0, 20.0, 0.0);
+        let write = |on: &mut Mat, text: &str, x: i32, y: i32, size: f64, thick: i32| {
+            let (at, font) = (opencv::core::Point::new(x, y), imgproc::FONT_HERSHEY_DUPLEX);
+            let (white, smooth) = (Scalar::all(255.0), imgproc::LINE_AA);
+            imgproc::put_text(on, text, at, font, size, white, thick, smooth, false).unwrap();
+        };
+        let mut level = Mat::new_rows_cols_with_default(64, 440, CV_8UC3, navy).unwrap();
+        write(&mut level, "MIDDLEMARCH", 120, 43, 1.1, 2);
+        let mut spine = Mat::default();
+        opencv::core::rotate(&level, &mut spine, opencv::core::ROTATE_90_CLOCKWISE).unwrap();
+        write(&mut spine, "ELIOT", 7, 50, 0.5, 1);
+        let mut image =
+            Mat::new_rows_cols_with_default(600, 500, CV_8UC3, Scalar::all(200.0)).unwrap();
+        let at = opencv::core::Rect::new(200, 80, 64, 440);
+        spine
+            .copy_to(&mut Mat::roi_mut(&mut image, at).unwrap())
+            .unwrap();
+        let mut reader = Reader::with(BookDetector::new(&trained).unwrap(), Some(models)).unwrap();
+        let mut regions = [Region::new([200.0, 80.0, 264.0, 520.0], vec![])];
+        reader.read_spines(&image, &mut regions, &[]).unwrap();
+        let lines = &regions[0].lines;
+        assert_eq!(regions[0].text(), "ELIOT / MIDDLEMARCH", "{lines:?}");
+        assert!(!lines[0].vertical() && lines[0].direction.0 > 0.9);
+        assert!(lines[1].vertical() && lines[1].direction.1 > 0.9);
     }
 
     /// A drawn row of spines, with the real models if they are here.

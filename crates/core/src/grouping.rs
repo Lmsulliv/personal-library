@@ -229,28 +229,49 @@ pub fn merge_lines(mut scored: Vec<(Line, f64)>) -> Vec<Line> {
 ///
 /// A line that covers earlier ones takes their place only if it is clearly fuller than all of
 /// them together. Otherwise it is dropped, even if it differs: two versions of one title look
-/// like more text than the book has.
-pub fn reread(before: Vec<(Line, f64)>, mut again: Vec<(Line, f64)>) -> Vec<Line> {
+/// like more text than the book has. Lines in `spare` never replace any: they are only added where
+/// there is no other text.
+pub fn reread(
+    before: Vec<(Line, f64)>,
+    mut again: Vec<(Line, f64)>,
+    mut spare: Vec<(Line, f64)>,
+) -> Vec<Line> {
     let fullness = |(line, score): &(Line, f64)| line.text.chars().count() as f64 * score.powi(3);
     again.sort_by(|a, b| order(fullness(b), fullness(a)));
     let least = if before.is_empty() { 0.0 } else { 0.75 };
+    let covers = |new: &Line, old: &Line| {
+        shared(new.bbox, old.bbox) > 0.5
+            && (!(new.vertical() && old.vertical() || new.tilt().abs() > STRAIGHT)
+                || same_spine(new, old))
+    };
     let mut kept = before;
     for mut new in again {
-        let covered = |old: &(Line, f64)| {
-            shared(new.0.bbox, old.0.bbox) > 0.5
-                && (!(new.0.vertical() && old.0.vertical() || new.0.tilt().abs() > STRAIGHT)
-                    || same_spine(&new.0, &old.0))
+        let (old, rest): (Vec<_>, Vec<_>) =
+            (kept.iter().cloned()).partition(|(old, _)| covers(&new.0, old));
+        // A few letters that seem to run the other way are a piece of the word, cut out nearly
+        // square: "KE" and "EPER" don't outweigh "KEEPER".
+        let piece = |(l, _): &&(Line, f64)| {
+            l.vertical() != new.0.vertical()
+                && is_alpha(&l.text)
+                && l.text.chars().count() <= 3
+                && new.0.text.chars().count() > 3
         };
-        let (old, rest): (Vec<_>, Vec<_>) = kept.iter().cloned().partition(covered);
+        let had: f64 = old.iter().filter(|l| !piece(l)).map(fullness).sum();
         if old.is_empty() {
             if new.1 >= least {
                 kept.push(new);
             }
-        } else if fullness(&new) > 1.1 * old.iter().map(fullness).sum::<f64>() {
+        } else if fullness(&new) > 1.1 * had {
             // Boxes in a small picture come out too thick.
             let size = old.iter().map(|(l, _)| l.size).fold(0.0, f64::max);
             new.0.size = new.0.size.min(size);
             kept = rest;
+            kept.push(new);
+        }
+    }
+    spare.sort_by(|a, b| order(fullness(b), fullness(a)));
+    for new in spare {
+        if new.1 >= least && !kept.iter().any(|(old, _)| covers(&new.0, old)) {
             kept.push(new);
         }
     }
@@ -783,7 +804,7 @@ mod tests {
                 .map(|&(t, score, x)| (line(t, x, 10.0, 10.0 * t.len() as f64, size), score))
                 .collect()
         };
-        let mut found = reread(lines(before, 20.0), lines(again, 45.0));
+        let mut found = reread(lines(before, 20.0), lines(again, 45.0), vec![]);
         assert!(before.is_empty() || found.iter().all(|l| l.size <= 20.0 || l.bbox[0] >= 500.0));
         found.sort_by(|a, b| order(a.bbox[0], b.bbox[0]));
         found.into_iter().map(|l| l.text).collect()
@@ -822,6 +843,46 @@ mod tests {
         assert_eq!(after(&author, &[("NISTRN", 0.65, 500.0)]), ["SANDERSON"]); // too unsure
         assert_eq!(after(&[], &[("NISTRN", 0.65, 500.0)]), ["NISTRN"]); // better than nothing
         assert_eq!(after(&author, &[]), ["SANDERSON"]);
+    }
+
+    /// Text down a spine 30 wide that stands at 0: where it starts, at 20 a letter.
+    fn down(text: &str, y: f64) -> Line {
+        Line {
+            direction: (0.0, 1.0),
+            size: 30.0,
+            ..line(text, 0.0, y, 30.0, 20.0 * text.len() as f64)
+        }
+    }
+
+    #[test]
+    fn piece_that_seems_to_run_the_other_way_gives_way_to_the_word() {
+        let read = |piece: &str| {
+            let before = vec![
+                (line(piece, 0.0, 0.0, 30.0, 40.0), 1.0),
+                (down("EPER", 40.0), 1.0),
+            ];
+            let found = reread(before, vec![(down("KEEPER", 0.0), 1.0)], vec![]);
+            found.into_iter().map(|l| l.text).collect::<Vec<_>>()
+        };
+        assert_eq!(read("KE"), ["KEEPER"]);
+        assert_eq!(read("10"), ["10", "EPER"]); // may be the number of the volume
+    }
+
+    #[test]
+    fn spare_lines_only_fill_gaps() {
+        let title = || vec![(down("KEEPR", 0.0), 0.8)];
+        let texts = |lines: Vec<Line>| lines.into_iter().map(|l| l.text).collect::<Vec<_>>();
+        let spare = || vec![(down("KEEPER", 0.0), 1.0), (down("MESSENGER", 200.0), 0.9)];
+        assert_eq!(
+            texts(reread(title(), vec![], spare())),
+            ["KEEPR", "MESSENGER"]
+        );
+        assert_eq!(
+            texts(reread(vec![], title(), spare())),
+            ["KEEPR", "MESSENGER"]
+        );
+        let unsure = vec![(down("MESSENGER", 200.0), 0.7)];
+        assert_eq!(texts(reread(title(), vec![], unsure)), ["KEEPR"]);
     }
 
     #[test]
