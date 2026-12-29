@@ -33,8 +33,12 @@
   /* The photo */
   #stage { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
   #photo { flex: 1; min-height: 0; position: relative; }
-  #photo svg, #level svg { position: absolute; inset: 0; width: 100%; height: 100%; }
-  #level { height: 132px; position: relative; border-top: 1px solid var(--line); background: #0f1011; }
+  #photo svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  /* The book by itself, facing the viewer */
+  #face { height: 132px; padding: 8px; border-top: 1px solid var(--line); background: #0f1011; }
+  #face.cover { height: 40%; }
+  #face img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  #face img.flipped { rotate: 180deg; }
   #caption {
     display: flex; gap: 16px; align-items: center; padding: 8px 16px; color: var(--quiet);
     border-top: 1px solid var(--line); font-size: 13px;
@@ -114,7 +118,8 @@
   @media (max-width: 820px) {
     body { height: auto; grid-template-columns: minmax(0, 1fr); }
     #photo { flex: none; height: 48vh; }
-    #level { height: 96px; }
+    #face { height: 96px; }
+    #face.cover { height: 40vh; }
     aside { border-left: 0; border-top: 1px solid var(--line); }
   }
 </style>
@@ -122,11 +127,11 @@
 <body>
 <section id="stage" aria-label="Photo">
   <div id="photo"></div>
-  <div id="level"></div>
+  <div id="face"></div>
   <div id="caption" hidden>
     <span class="name"></span>
     <button class="plain" id="whole">Whole photo <kbd>A</kbd></button>
-    <button class="plain" id="flip">Turn spine <kbd>F</kbd></button>
+    <button class="plain" id="flip">Turn book <kbd>F</kbd></button>
   </div>
 </section>
 <aside>
@@ -307,20 +312,20 @@ const points = (corners) => corners.map((p) => p.join()).join(" ");
 const between = (p, q) => Math.hypot(q[0] - p[0], q[1] - p[1]);
 
 /** A drawing of part of the photo, made once for each photo as decoding one takes a while. */
-function canvas(place, sheet) {
-  const box = $(place);
+function canvas(sheet) {
+  const box = $("#photo");
   if (box.dataset.sheet !== sheet.id) {
     const image = make("image", {href: `/pictures/${sheet.id}.jpg`, width: sheet.width, height: sheet.height});
-    box.replaceChildren(make("svg", {role: "img"}, make("g", {}, image, make("g", {class: "outlines"}))));
+    box.replaceChildren(make("svg", {role: "img"}, image, make("g", {class: "outlines"})));
     box.dataset.sheet = sheet.id;
   }
   const svg = box.firstChild;
-  return {svg, turn: svg.firstChild, outlines: svg.querySelector(".outlines"),
+  return {svg, outlines: svg.querySelector(".outlines"),
           aspect: box.clientWidth / Math.max(box.clientHeight, 1)};
 }
 
 function drawPhoto(book) {
-  const {svg, outlines, aspect} = canvas("#photo", book.sheet);
+  const {svg, outlines, aspect} = canvas(book.sheet);
   const {width, height, books} = book.sheet;
   const xs = book.corners.map((p) => p[0]), ys = book.corners.map((p) => p[1]);
   let [x, y, w, h] = [Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)];
@@ -337,24 +342,22 @@ function drawPhoto(book) {
     make("polygon", {class: "this", points: points(book.corners)}));
 }
 
-/** The spine by itself, laid level so that it can be read. Not for covers. */
-function drawLevel(book) {
+/** The book by itself, as it is when seen from the front, laid level if it is a spine. */
+function drawFace(book) {
   const [a, b, c, d] = book.corners;
-  const across = (between(a, b) + between(d, c)) / 2, down = (between(a, d) + between(b, c)) / 2;
-  const long = Math.max(across, down), short = Math.min(across, down);
-  const spine = long > 1.6 * short;
-  $("#level").hidden = $("#flip").hidden = !spine;
-  if (!spine) return;
-  const {svg, turn, aspect} = canvas("#level", book.sheet);
-  const [from, to] = down > across ? [a, d] : [a, b];
-  let angle = Math.atan2(to[1] - from[1], to[0] - from[0]);
-  if (book.reading !== null && Math.cos(book.reading - angle) < -0.01) angle += Math.PI;
-  if (flipped) angle += Math.PI;
-  const x = (a[0] + b[0] + c[0] + d[0]) / 4, y = (a[1] + b[1] + c[1] + d[1]) / 4;
-  turn.setAttribute("transform", `rotate(${-angle * 180 / Math.PI} ${x} ${y})`);
-  const wide = Math.max(long * 1.04, short * 1.1 * aspect), high = wide / aspect;
-  svg.setAttribute("viewBox", [x - wide / 2, y - high / 2, wide, high].join(" "));
-  svg.setAttribute("aria-label", "The same book laid level");
+  const across = between(a, b) + between(d, c), down = between(a, d) + between(b, c);
+  const box = $("#face"), address = `/faces/${book.id}.jpg`;
+  box.hidden = false;
+  box.classList.toggle("cover", Math.max(across, down) <= 1.7 * Math.min(across, down));
+  if (box.firstChild?.getAttribute("src") !== address) {
+    // A new one each time, as the old one would show the book before until the next is loaded.
+    box.replaceChildren(Object.assign(new Image(), {src: address, alt: "The same book, turned to face you"}));
+    box.firstChild.onload = () => {
+      const list = shown(), next = list.slice(list.indexOf(book) + 1).find((b) => !b.mark);
+      if (next) new Image().src = `/faces/${next.id}.jpg`; // so that it is there at once
+    };
+  }
+  box.firstChild.classList.toggle("flipped", flipped);
 }
 
 // ------------------------------------------------------------------- the panel
@@ -393,8 +396,10 @@ function draw() {
   $("#book").hidden = $("#caption").hidden = !book;
   $("#nothing").hidden = !!book;
   if (!book) {
-    for (const place of ["#photo", "#level"]) { $(place).replaceChildren(); delete $(place).dataset.sheet; }
-    $("#level").hidden = true;
+    $("#photo").replaceChildren();
+    delete $("#photo").dataset.sheet;
+    $("#face").replaceChildren();
+    $("#face").hidden = true;
     const [title, more] = !all.length
       ? ["Nothing to review yet", "Scan some photos with bookspotter -r and this folder. They appear here as they are done."]
       : !list.length ? ["No books like that", "Choose another photo or kind of book above."]
@@ -404,8 +409,8 @@ function draw() {
     $("#nothing p").textContent = more;
     return;
   }
+  drawFace(book); // first, as it leaves more or less room for the photo
   drawPhoto(book);
-  drawLevel(book);
   $("#caption .name").textContent = book.sheet.name;
   $("#whole").setAttribute("aria-pressed", whole);
 
@@ -545,7 +550,7 @@ document.addEventListener("keydown", (e) => {
   const act = KEYS[e.key.length === 1 ? e.key.toLowerCase() : e.key];
   if (act) { e.preventDefault(); act(); }
 });
-new ResizeObserver(() => { if (now()) { drawPhoto(now()); drawLevel(now()); } }).observe($("#stage"));
+new ResizeObserver(() => { if (now()) { drawPhoto(now()); } }).observe($("#stage"));
 
 async function refresh() {
   if (!busy) {

@@ -245,8 +245,9 @@ Scan with `-r` to queue every outline, recognised or not, then go through them o
     target/release/bookspotter toScan -r review
     target/release/review_books review
 
-Both can run at once: books appear on the page as each photo is done. Each one is shown in its photo, and laid level
-if it is a spine, with these choices:
+Both can run at once: books appear on the page as each photo is done. Each one is shown in its photo, and below that
+by itself as it is seen from the front: what the camera saw at an angle is stretched until it is a rectangle again, with
+the text level. That is made when it is shown, so it works for earlier scans too. Then there are these choices:
 
 | Key | Verdict |
 | --- | --- |
@@ -262,7 +263,10 @@ The search for the right book sees through spelling mistakes, half-typed words a
 match first. Of books with the same title, those by the author with the most books in the photo come first. (openlibrary.org,
 which is asked if there is no copy of it on this computer, needs the words spelled right.)
 
-`Z` undoes, `←` and `→` go back and skip, `A` shows the whole photo and `F` turns the spine over. The table at the
+The scanner doesn't read the books that way. Tried on 551 books with a verdict, it read them no better, as it already
+straightens each line of text, and lost about as many right answers as it gained.
+
+`Z` undoes, `←` and `→` go back and skip, `A` shows the whole photo and `F` turns the book over. The table at the
 bottom counts the verdicts, with the share of identified books and guesses that were right.
 
 Verdicts are saved at once, in `verdicts.json` in the same folder, and are never changed by scanning. After changing the program,

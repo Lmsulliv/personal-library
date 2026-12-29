@@ -13,6 +13,8 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, bail, ensure};
 use bookspotter_core::matching::identity;
 use bookspotter_core::{Book, Found, Quad, Region, around};
+use bookspotter_vision::face::{Outline, extent, faces, flat, level};
+use bookspotter_vision::images::load_image;
 use opencv::core::{Mat, Vector};
 use opencv::imgcodecs;
 use opencv::prelude::*;
@@ -23,6 +25,10 @@ const VERDICTS: &str = "verdicts.json";
 const SAME_BOOK: f64 = 0.8;
 /// An outline that was bad is only taken to be still bad if it has hardly changed.
 const SAME_OUTLINE: f64 = 0.95;
+
+/// How large a book facing the viewer is shown: this long, unless that enlarges it more than so.
+const FACE: f64 = 1600.0;
+const MOST_ZOOM: f64 = 3.0;
 
 /// Which book something is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -191,11 +197,20 @@ pub struct Sheet {
     pub books: Vec<Judged>,
 }
 
+/// A picture with the books in it as they are when seen from the front.
+struct Fitted {
+    picture: Picture,
+    image: Mat,
+    faces: Vec<Quad>,
+}
+
 /// The folder with everything to review.
 pub struct Review {
     folder: PathBuf,
     /// Held while verdicts are read and written back.
     writing: Mutex<()>,
+    /// The picture last asked for, as reading one and fitting its books takes a while.
+    fitted: Mutex<Option<Fitted>>,
 }
 
 impl Review {
@@ -205,6 +220,7 @@ impl Review {
         Ok(Review {
             folder: folder.to_owned(),
             writing: Mutex::default(),
+            fitted: Mutex::default(),
         })
     }
 
@@ -266,6 +282,46 @@ impl Review {
         }
         pictures.sort_by(|a, b| (&a.scanned, &a.name, &a.id).cmp(&(&b.scanned, &b.name, &b.id)));
         Ok(pictures)
+    }
+
+    /// One book by itself as a JPEG, turned to face the viewer, with its text level. None if there is
+    /// no such outline.
+    pub fn face(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        let mut fitted = self.fitted.lock().unwrap_or_else(|e| e.into_inner());
+        let find = |p: &Picture| p.books.iter().position(|b| b.id == id);
+        if fitted.as_ref().is_none_or(|f| find(&f.picture).is_none()) {
+            let mut pictures = self.pictures()?.into_iter();
+            let Some(picture) = pictures.find(|p| find(p).is_some()) else {
+                return Ok(None);
+            };
+            *fitted = None; // the one before takes much memory
+            let image = load_image(&self.picture(&picture.id).to_string_lossy())?;
+            let outlines: Vec<Outline> = (picture.books.iter())
+                .map(|b| Outline {
+                    corners: b.corners,
+                    reading: b.reading,
+                })
+                .collect();
+            let faces = faces(&image, &outlines)?;
+            *fitted = Some(Fitted {
+                picture,
+                image,
+                faces,
+            });
+        }
+        let Some((fitted, i)) = fitted.as_ref().and_then(|f| Some((f, find(&f.picture)?))) else {
+            return Ok(None);
+        };
+        let face = level(fitted.faces[i], fitted.picture.books[i].reading);
+        let size = extent(face);
+        let zoom = (FACE / size[0].max(size[1]).max(1.0)).min(MOST_ZOOM);
+        let shown = size.map(|v| (v * zoom).round().max(1.0) as i32);
+        let picture = flat(&fitted.image, face, size, shown)?;
+        let mut data = Vector::new();
+        let quality = Vector::from_slice(&[imgcodecs::IMWRITE_JPEG_QUALITY, 90]);
+        let done = imgcodecs::imencode(".jpg", &picture, &mut data, &quality)?;
+        ensure!(done, "could not make the picture");
+        Ok(Some(data.to_vec()))
     }
 
     pub fn verdicts(&self) -> Result<Vec<Verdict>> {
@@ -492,6 +548,37 @@ mod tests {
             let id = self.books()[i].scanned.id.clone();
             self.review.decide(&id, Some(mark), book.map(Answer::from))
         }
+    }
+
+    #[test]
+    fn a_book_is_shown_by_itself_with_its_text_level() {
+        let desk = Desk::new();
+        let mut leaning = spine(0.0, None);
+        let title = turned([170.0, 100.0, 260.0, 112.0], 0.1);
+        leaning.0.lines = vec![Line::from_quad("A CLOTH COVER", title)];
+        leaning.0.corners = Some(turned([150.0, 60.0, 280.0, 170.0], 0.1)); // not a spine
+        desk.scan(&[spine(20.0, None), leaning]);
+        let size = |id: &str| {
+            let data = desk.review.face(id).unwrap()?;
+            let picture = bookspotter_vision::images::decode(&data).unwrap();
+            Some((picture.cols(), picture.rows()))
+        };
+        let books = desk.books();
+        assert_eq!(size(&books[0].scanned.id), Some((600, 90))); // 200 by 30, laid level
+        assert_eq!(size(&books[1].scanned.id), Some((390, 330)));
+        assert_eq!(size("abc"), None);
+        // An outline that is hardly there still gives a picture.
+        let mut thin = spine(0.0, None);
+        thin.0.corners = Some([[9.0, 5.0], [15.0, 90.0], [9.0, 90.0], [9.0, 5.0]]);
+        let mut none = spine(0.0, None);
+        none.0.corners = Some([[9.0, 5.0]; 4]);
+        desk.scan(&[thin, none]);
+        for book in desk.books() {
+            assert!(size(&book.scanned.id).is_some());
+        }
+        // Scanned again, with the outline elsewhere.
+        desk.scan(&[spine(50.0, None)]);
+        assert!(size(&desk.books()[0].scanned.id).is_some());
     }
 
     #[test]

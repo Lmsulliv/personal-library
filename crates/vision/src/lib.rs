@@ -4,6 +4,7 @@ pub mod abreast;
 pub mod align;
 pub mod colour;
 pub mod detector;
+pub mod face;
 pub mod files;
 pub mod images;
 mod numbers;

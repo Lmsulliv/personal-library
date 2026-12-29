@@ -101,18 +101,24 @@ impl<C: Catalogue> Site<C> {
                 Reply::json(&json!({}))
             }
             (Method::Get, path) => {
-                let id = path
-                    .strip_prefix("/pictures/")
-                    .and_then(|p| p.strip_suffix(".jpg"))
-                    .filter(|id| id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-                match id.map(|id| std::fs::read(self.review.picture(id))) {
-                    Some(Ok(body)) => Ok(Reply {
+                let named = |folder: &str| {
+                    let id = path.strip_prefix(folder)?.strip_suffix(".jpg")?;
+                    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+                    id.bytes().all(plain).then_some(id)
+                };
+                let body = if let Some(id) = named("/faces/") {
+                    self.review.face(id)?
+                } else {
+                    named("/pictures/").and_then(|id| std::fs::read(self.review.picture(id)).ok())
+                };
+                Ok(match body {
+                    Some(body) => Reply {
                         status: 200,
                         kind: "image/jpeg",
                         body,
-                    }),
-                    _ => Ok(Reply::error(404, "not found")),
-                }
+                    },
+                    None => Reply::error(404, "not found"),
+                })
             }
             _ => Ok(Reply::error(404, "not found")),
         }
@@ -178,6 +184,7 @@ fn from_page(request: &Request, port: u16) -> bool {
 }
 
 fn serve<C: Catalogue>(site: &Site<C>, mut request: Request, port: u16) -> Result<()> {
+    let face = request.url().starts_with("/faces/");
     let reply = if from_page(&request, port) {
         let mut body = Vec::new();
         request.as_reader().take(1 << 20).read_to_end(&mut body)?;
@@ -190,8 +197,9 @@ fn serve<C: Catalogue>(site: &Site<C>, mut request: Request, port: u16) -> Resul
     let header = |name: &str, value: &str| {
         Header::from_bytes(name, value).map_err(|()| anyhow!("bad header"))
     };
-    // A picture never changes under its name.
+    // A picture never changes under its name. How a book is turned may, with the program.
     let keep = match reply.kind {
+        "image/jpeg" if face => "private, max-age=600",
         "image/jpeg" => "private, max-age=86400, immutable",
         _ => "no-store",
     };
@@ -314,6 +322,8 @@ mod tests {
         for bad in [
             "/pictures/../ab-1.jpg",
             "/pictures/x.jpg",
+            "/faces/x.jpg",
+            "/faces/../ab-1.jpg",
             "/verdicts.json",
             "/pictures/.jpg",
         ] {

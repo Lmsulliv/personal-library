@@ -9,12 +9,11 @@
 use anyhow::Result;
 use bookspotter_core::Region;
 use opencv::core::{
-    BORDER_REPLICATE, CV_8UC3, Mat, Point2f, Rect as Pixels, Scalar, Size, Vector,
-    perspective_transform,
+    CV_8UC3, Mat, Point2f, Rect as Pixels, Scalar, Size, Vector, perspective_transform,
 };
 use opencv::{imgproc, prelude::*};
 
-use crate::pixels::resize;
+use crate::face::flat;
 
 /// Four corners, clockwise from where the top left is on the sheet.
 type Quad = [[f64; 2]; 4];
@@ -179,32 +178,10 @@ fn strip(
     let zoom = (thick / wide.min(high))
         .min(MOST_ZOOM)
         .min(most / wide.max(high));
-    let size = |by: f64| {
-        Size::new(
-            (wide * by).round().max(1.0) as i32,
-            (high * by).round().max(1.0) as i32,
-        )
-    };
-    // Shrinking is done after, as taking single pixels would break up thin letters.
-    let first = size(zoom.max(1.0));
-    let corners: Vector<Point2f> = from.into_iter().map(point).collect();
-    let change = imgproc::get_perspective_transform_def(&corners, &rectangle(first, 0, 0))?;
-    let mut flat = Mat::default();
-    imgproc::warp_perspective(
-        image,
-        &mut flat,
-        &change,
-        first,
-        imgproc::INTER_CUBIC,
-        BORDER_REPLICATE,
-        Scalar::default(),
-    )?;
-    if zoom < 1.0 {
-        flat = resize(&flat, size(zoom), imgproc::INTER_AREA)?;
-    }
+    let size = [wide, high].map(|v| (v * zoom).round().max(1.0) as i32);
     Ok(Strip {
         region,
-        image: flat,
+        image: flat(image, from, [wide, high], size)?,
         from,
         pose,
     })
