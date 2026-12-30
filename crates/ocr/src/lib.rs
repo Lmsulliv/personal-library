@@ -104,8 +104,9 @@ impl Ocr {
         })
     }
 
-    /// Read a BGR image. No text gives an empty list.
-    pub fn read(&mut self, image: &Mat) -> Result<Vec<Reading>> {
+    /// Read a BGR image. No text gives an empty list. Threads can do this at the same time: while one
+    /// looks for lines, another can read those of its own image.
+    pub fn read(&self, image: &Mat) -> Result<Vec<Reading>> {
         if image.empty() {
             return Ok(vec![]);
         }

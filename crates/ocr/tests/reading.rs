@@ -74,7 +74,7 @@ const PAGE: [&str; 4] = ["THELONGWINTER", "LAURAWILDER", "HARPER", "1940"];
 
 #[test]
 fn reads_lines_in_order_with_their_places() {
-    let Some(mut ocr) = ocr() else { return };
+    let Some(ocr) = ocr() else { return };
     let readings = ocr.read(&page()).unwrap();
     assert_eq!(texts(&readings), PAGE);
     assert!(readings.iter().all(|r| r.score > 0.8 && r.score <= 1.0));
@@ -88,7 +88,7 @@ fn reads_lines_in_order_with_their_places() {
 
 #[test]
 fn reads_upside_down_and_upright_text() {
-    let Some(mut ocr) = ocr() else { return };
+    let Some(ocr) = ocr() else { return };
     let mut upside_down = texts(&ocr.read(&turned(&page(), ROTATE_180)).unwrap());
     upside_down.sort();
     let mut expected = PAGE;
@@ -101,7 +101,7 @@ fn reads_upside_down_and_upright_text() {
 
 #[test]
 fn medium_networks_read_the_same_page() {
-    let Some(mut ocr) = with(Networks::Medium) else {
+    let Some(ocr) = with(Networks::Medium) else {
         return;
     };
     assert_eq!(texts(&ocr.read(&page()).unwrap()), PAGE);
@@ -114,7 +114,7 @@ fn medium_networks_read_the_same_page() {
 
 #[test]
 fn reads_a_long_strip_in_its_own_coordinates() {
-    let Some(mut ocr) = ocr() else { return };
+    let Some(ocr) = ocr() else { return };
     let mut strip = blank(1200, 60); // gets black bands, which must not show in the places
     write(&mut strip, "A SHORT HISTORY", 300, 45, 1.4);
     let readings = ocr.read(&strip).unwrap();
@@ -129,7 +129,7 @@ fn reads_a_long_strip_in_its_own_coordinates() {
 
 #[test]
 fn shrinks_a_huge_image_and_scales_the_places_back() {
-    let Some(mut ocr) = ocr() else { return };
+    let Some(ocr) = ocr() else { return };
     let mut image = blank(3600, 1000);
     write(&mut image, "MIDDLEMARCH", 2400, 600, 4.0);
     let readings = ocr.read(&image).unwrap();
@@ -143,7 +143,7 @@ fn shrinks_a_huge_image_and_scales_the_places_back() {
 
 #[test]
 fn reads_a_grey_image() {
-    let Some(mut ocr) = ocr() else { return };
+    let Some(ocr) = ocr() else { return };
     let mut grey = Mat::default();
     cvt_color_def(&page(), &mut grey, COLOR_BGR2GRAY).unwrap();
     assert_eq!(texts(&ocr.read(&grey).unwrap()), PAGE);
@@ -151,7 +151,7 @@ fn reads_a_grey_image() {
 
 #[test]
 fn odd_images_do_not_panic() {
-    let Some(mut ocr) = ocr() else { return };
+    let Some(ocr) = ocr() else { return };
     assert_eq!(ocr.read(&Mat::default()).unwrap(), []);
     for (width, height) in [(1, 1), (640, 480), (8, 60), (200, 2), (31, 31)] {
         assert_eq!(

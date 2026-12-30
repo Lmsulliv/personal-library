@@ -18,8 +18,8 @@ use indexmap::IndexMap;
 use regex::Regex;
 
 use crate::catalogue::{
-    all, book as entry, books, distinct, editions, is_author, length, locked, queries, strings,
-    title, together,
+    AT_ONCE, all, book as entry, books, distinct, editions, is_author, length, locked, queries,
+    strings, title, together,
 };
 use crate::gap::{Gap, gaps};
 use crate::numbered::{self, Set};
@@ -1314,6 +1314,7 @@ impl SecondLook {
         let is_word = |w: &str| self.library.is_word(w);
         // Gaps are judged by what was known before any of this guessing.
         let before = found.to_vec();
+        let mut texts = self.texts(&before, &sure);
         for (i, (region, book)) in found.iter_mut().enumerate() {
             if book.as_ref().is_some_and(|b| !b.is_guess()) {
                 continue;
@@ -1371,7 +1372,11 @@ impl SecondLook {
                         Some(a) => link(b, &near).0 >= 0.25 || exact(b) > exact(a),
                         None => true,
                     };
-                    *book = self.by_text(region, &near)?.filter(better).or(alike);
+                    let by_text = match texts.remove(&i) {
+                        Some(guess) => guess,
+                        None => self.by_text(region, &near),
+                    };
+                    *book = by_text?.filter(better).or(alike);
                     if let Some((gap, b)) = wanted(&gaps, book) {
                         gap.back(b);
                     } else {
@@ -1406,6 +1411,33 @@ impl SecondLook {
             taken.extend(book.as_ref().map(|b| b.key.clone()));
         }
         Ok(())
+    }
+
+    /// What `by_text` says of the books that are still unknown, by their place in `found`. It takes
+    /// longest of all guessing, mostly waiting for cover pictures, and nearly every one of them gets
+    /// that far, so several are done at a time. Only with a catalogue on this computer: a website may
+    /// be asked only so much, and what it is asked first then matters.
+    fn texts(
+        &self,
+        found: &[Found],
+        sure: &[(Region, Book)],
+    ) -> HashMap<usize, Result<Option<Book>>> {
+        let mut texts = HashMap::new();
+        if !self.library.quick() {
+            return texts;
+        }
+        let open: Vec<usize> = (0..found.len())
+            .filter(|&i| found[i].1.is_none() && legible(&without_blurbs(&found[i].0)))
+            .collect();
+        let look = |n: usize| {
+            let region = &found[open[n]].0;
+            self.by_text(region, &neighbours(region, sure))
+        };
+        together(open.len(), AT_ONCE, look, |n, guess| {
+            texts.insert(open[n], guess);
+            true
+        });
+        texts
     }
 
     /// Tell the later volumes of a series from the first, if that has the name of the series: every

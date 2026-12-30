@@ -6,11 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use bookspotter_core::{Look, Tint};
 use tempfile::TempDir;
 
 use super::*;
 use crate::catalogue::together;
-use crate::{Hardcover, OpenLibrary, SavedLookups};
+use crate::{CoverColours, Hardcover, OpenLibrary, SavedLookups};
 
 const DAY: f64 = 86400.0;
 
@@ -260,4 +261,31 @@ fn quitting_drops_queued_lookups() {
             .all(|a| *a == Err(LookupFailed("stopped".into())))
     );
     assert!(web.sent().is_empty() && clock.waits.lock().unwrap().is_empty());
+}
+
+struct NoColours;
+
+impl CoverColours for NoColours {
+    fn colours(&self, _: &[u8]) -> Option<(Look, Tint)> {
+        None
+    }
+}
+
+#[test]
+fn a_cover_that_several_want_at_once_is_fetched_once() {
+    let web = FakeWeb::new(|_| {
+        sleep(Duration::from_millis(50)); // long enough for all to ask
+        (200, json!({}))
+    });
+    let clock = Arc::new(FakeClock::default());
+    let library = OpenLibrary::new(None, "", Some(Arc::new(NoColours))).over(web.clone(), clock);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| library.cover_look(Some(5)));
+        }
+    });
+    library.cover_look(Some(5));
+    assert_eq!(web.sent().len(), 1);
+    library.cover_look(Some(6));
+    assert_eq!(web.sent().len(), 2);
 }

@@ -6,7 +6,7 @@ use std::io::{Read, Write as _};
 use std::num::NonZero;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -41,7 +41,7 @@ const VAGUE_SUBJECTS: [&str; 11] = [
 ];
 
 /// Lookups under way together on a website; replies take longer than the gaps between requests.
-const AT_ONCE: usize = 3;
+pub(crate) const AT_ONCE: usize = 3;
 
 /// The catalogue could not be reached (as opposed to: found nothing).
 #[derive(Clone, Debug, PartialEq)]
@@ -703,12 +703,15 @@ impl Desk {
     }
 }
 
+/// The colours of a cover, once they are known. None if there is no picture to be had.
+type Cover = OnceLock<Option<(Look, Tint)>>;
+
 pub struct OpenLibrary {
     desk: Desk,
     /// Asked instead of the website, except for covers.
     local: Option<LocalLibrary>,
     colours: Option<Arc<dyn CoverColours>>,
-    covers: Mutex<HashMap<i64, Option<(Look, Tint)>>>,
+    covers: Mutex<HashMap<i64, Arc<Cover>>>,
 }
 
 impl OpenLibrary {
@@ -780,19 +783,19 @@ impl OpenLibrary {
     fn cover(&self, cover: Option<i64>) -> Option<(Look, Tint)> {
         let cover = cover.filter(|&c| c > 0)?;
         let colours = self.colours.as_ref()?;
-        if let Some(known) = locked(&self.covers).get(&cover) {
-            return known.clone();
-        }
-        // Only ever a tie-breaker, so carry on without it if it can't be had.
-        let url = format!("https://covers.openlibrary.org/b/id/{cover}-M.jpg");
-        let reply = self
-            .desk
-            .send(&url, &[], None, 8)
-            .ok()
-            .filter(|r| r.ok() && !r.body.is_empty());
-        let found = reply.and_then(|r| colours.colours(&r.body));
-        locked(&self.covers).insert(cover, found.clone());
-        found
+        let entry = locked(&self.covers).entry(cover).or_default().clone();
+        // Another thread that wants the same one waits for it here.
+        let found = entry.get_or_init(|| {
+            // Only ever a tie-breaker, so carry on without it if it can't be had.
+            let url = format!("https://covers.openlibrary.org/b/id/{cover}-M.jpg");
+            let reply = self
+                .desk
+                .send(&url, &[], None, 8)
+                .ok()
+                .filter(|r| r.ok() && !r.body.is_empty());
+            colours.colours(&reply?.body)
+        });
+        found.clone()
     }
 }
 
@@ -846,10 +849,8 @@ impl Catalogue for OpenLibrary {
     }
 
     fn cover_tint(&self, cover: Option<i64>) -> Option<Tint> {
-        locked(&self.covers)
-            .get(&cover?)?
-            .as_ref()
-            .map(|(_, tint)| *tint)
+        let entry = locked(&self.covers).get(&cover?)?.clone();
+        entry.get()?.as_ref().map(|(_, tint)| *tint)
     }
 }
 

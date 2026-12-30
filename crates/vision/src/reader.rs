@@ -21,6 +21,7 @@ use crate::abreast::part_abreast;
 use crate::colour::of_book;
 use crate::detector::BookDetector;
 use crate::files::ocr_models;
+use crate::lanes::each;
 use crate::outlines::{fit_outlines, split_sets};
 use crate::pixels::{blur, part, scale, straight};
 use crate::slant::{View, best_views, distinct, in_place, leans};
@@ -37,7 +38,7 @@ struct TextReader {
 }
 
 impl TextReader {
-    fn get(&mut self, detail: bool) -> Result<&mut Ocr> {
+    fn get(&mut self, detail: bool) -> Result<&Ocr> {
         let (slot, networks) = if detail {
             (&mut self.medium, Networks::Medium)
         } else {
@@ -82,25 +83,29 @@ impl Reader {
     pub fn read(&mut self, image: &Mat, detail: bool) -> Result<Vec<Region>> {
         let (h, w) = (image.rows() as usize, image.cols() as usize);
         let careful = detail; // a small photo has no use for tiles, but does for the better networks
-        let mut lines = self.lines(image, (0, 0), 1.0, careful)?;
         let longest = w.max(h);
         let detail = detail && longest >= 1000;
-        if detail {
-            let size = (longest / 3).max(600);
-            let zoom = (1300.0 / size as f64).clamp(1.0, 2.0);
-            for tile in tiles(h, w, size) {
-                let Some(view) = part(image, tile.map(|v| v as i64))? else {
-                    continue;
-                };
-                // A copy, so that filters don't look beyond the tile.
-                let view = if zoom > 1.0 {
-                    scale(&view, zoom, imgproc::INTER_CUBIC)?
-                } else {
-                    view.try_clone()?
-                };
-                lines.extend(self.lines(&view, (tile[0], tile[1]), zoom, careful)?);
-            }
-        }
+        let size = (longest / 3).max(600);
+        let zoom = (1300.0 / size as f64).clamp(1.0, 2.0);
+        let tiles = if detail { tiles(h, w, size) } else { vec![] };
+        let ocr = self.text.get(careful)?;
+        // First the whole image, then each tile.
+        let read = each(1 + tiles.len(), |i| {
+            let Some(tile) = i.checked_sub(1).map(|i| tiles[i]) else {
+                return lines(ocr, image, (0, 0), 1.0);
+            };
+            let Some(view) = part(image, tile.map(|v| v as i64))? else {
+                return Ok(vec![]);
+            };
+            // A copy, so that filters don't look beyond the tile.
+            let view = if zoom > 1.0 {
+                scale(&view, zoom, imgproc::INTER_CUBIC)?
+            } else {
+                view.try_clone()?
+            };
+            lines(ocr, &view, (tile[0], tile[1]), zoom)
+        })?;
+        let lines = read.concat();
         let scored = lines.clone();
         let lines = merge_lines(lines);
         let boxes = self.boxes(image, detail, &lines)?;
@@ -195,29 +200,6 @@ impl Reader {
         self.look(&view.image, &parts, &own)
     }
 
-    /// Lines with their OCR scores, in full-image coordinates.
-    fn lines(
-        &mut self,
-        image: &Mat,
-        (x0, y0): (usize, usize),
-        zoom: f64,
-        detail: bool,
-    ) -> Result<Vec<(Line, f64)>> {
-        let readings = self
-            .text
-            .get(detail)?
-            .read(image)?
-            .into_iter()
-            .map(|reading| {
-                let place = |[x, y]: [f64; 2]| [x / zoom + x0 as f64, y / zoom + y0 as f64];
-                Reading {
-                    quad: reading.quad.map(place),
-                    ..reading
-                }
-            });
-        Ok(sound(readings))
-    }
-
     /// Read each spine by itself too, for lines that were missed or cut short. `scored` has the
     /// lines read so far, with their scores.
     fn read_spines(
@@ -230,12 +212,14 @@ impl Reader {
         let mut spare = found.clone();
         let mut marks: Vec<Vec<String>> = vec![Vec::new(); regions.len()];
         let ocr = self.text.get(true)?;
-        for sheet in spines::sheets(image, regions)? {
+        let sheets = spines::sheets(image, regions)?;
+        let read = each(sheets.len(), |i| ocr.read(&sheets[i].image))?;
+        for (sheet, readings) in sheets.iter().zip(read) {
             // By place, so that letters of different books aren't joined to words.
             // Text that stands on end on an enlarged spine is read better from the one laid level,
             // and only helps out where that has nothing.
             let mut places: BTreeMap<(usize, bool), Vec<Reading>> = BTreeMap::new();
-            for reading in ocr.read(&sheet.image)? {
+            for reading in readings {
                 if let Some((place, quad)) = sheet.locate(reading.quad)? {
                     let pose = sheet.pose(place);
                     let across = on_end(reading.quad);
@@ -282,13 +266,14 @@ impl Reader {
     /// Boxes round the books in some parts of an image.
     fn look(&mut self, image: &Mat, tiles: &[[usize; 4]], lines: &[Line]) -> Result<Vec<Rect>> {
         let (h, w) = (image.rows() as usize, image.cols() as usize);
-        let mut views = Vec::new();
-        for &tile in tiles {
+        let detector = &self.detector;
+        let views = each(tiles.len(), |i| {
+            let tile = tiles[i];
             let Some(view) = part(image, tile.map(|v| v as i64))? else {
-                continue;
+                return Ok(None);
             };
             let [x, y] = [tile[0] as f64, tile[1] as f64];
-            let mut found = self.detector.find(&view)?;
+            let mut found = detector.find(&view)?;
             for Find {
                 bbox: [x1, y1, x2, y2],
                 ..
@@ -296,8 +281,9 @@ impl Reader {
             {
                 (*x1, *y1, *x2, *y2) = (*x1 + x, *y1 + y, *x2 + x, *y2 + y);
             }
-            views.push((tile.map(|v| v as f64), whole(found, tile, h, w)));
-        }
+            Ok(Some((tile.map(|v| v as f64), whole(found, tile, h, w))))
+        })?;
+        let views: Vec<_> = views.into_iter().flatten().collect();
         Ok(combine_boxes(&views, lines, self.detector.cuts))
     }
 
@@ -369,6 +355,19 @@ impl Reader {
             .filter(|t| t.trim_matches(is_space).chars().count() >= 3)
             .collect())
     }
+}
+
+/// The lines in a part of an image that begins at `x0`, `y0` and is enlarged by `zoom`, with their
+/// OCR scores, in full-image coordinates.
+fn lines(ocr: &Ocr, image: &Mat, (x0, y0): (usize, usize), zoom: f64) -> Result<Vec<(Line, f64)>> {
+    let readings = ocr.read(image)?.into_iter().map(|reading| {
+        let place = |[x, y]: [f64; 2]| [x / zoom + x0 as f64, y / zoom + y0 as f64];
+        Reading {
+            quad: reading.quad.map(place),
+            ..reading
+        }
+    });
+    Ok(sound(readings))
 }
 
 /// A digit or Roman numeral by itself, which `sound` leaves out. Not 1 or I, as any upright stroke

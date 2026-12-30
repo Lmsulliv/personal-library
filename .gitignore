@@ -20,6 +20,7 @@ __pycache__/
 /results/
 /scanned/
 /review/
+*.csv
 
 # Empty clone with its own .git
 /personal-library/

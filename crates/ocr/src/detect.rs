@@ -30,7 +30,7 @@ impl Detector {
     }
 
     /// Boxes round lines of text, from top to bottom and left to right.
-    pub fn find(&mut self, image: &Mat) -> Result<Vec<Quad>> {
+    pub fn find(&self, image: &Mat) -> Result<Vec<Quad>> {
         let Size { width, height } = image.size()?;
         let ratio = (SHORT_SIDE / width.min(height) as f64).max(1.0);
         let size = Size::new(
@@ -45,10 +45,11 @@ impl Detector {
         // Not quite v / 255, which rounds differently.
         let table = std::array::from_fn(|v| (v as f32 * (1.0 / 255.0) - 0.5) / 0.5);
         planes(&resized, &table, w, &mut input)?;
-        self.network.run([1, 3, h, w], &input, |_, map| {
-            let map = Mat::new_rows_cols_with_data(size.height, size.width, &map[..w * h])?;
-            Ok(reading_order(boxes(&map, width, height)?))
-        })
+        // Copied, so that another thread can use the network meanwhile.
+        let take = |_: &[i64], map: &[f32]| Ok(map[..w * h].to_vec());
+        let map = self.network.run([1, 3, h, w], &input, take)?;
+        let map = Mat::new_rows_cols_with_data(size.height, size.width, &map)?;
+        Ok(reading_order(boxes(&map, width, height)?))
     }
 }
 

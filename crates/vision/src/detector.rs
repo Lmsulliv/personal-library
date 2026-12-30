@@ -35,7 +35,7 @@ impl BookDetector {
         Ok(BookDetector { cuts, network })
     }
 
-    pub fn find(&mut self, image: &impl Image) -> Result<Vec<Find>> {
+    pub fn find(&self, image: &impl Image) -> Result<Vec<Find>> {
         let size = Self::SIZE;
         let (w, h) = (f64::from(image.cols()), f64::from(image.rows()));
         let r = size as f64 / w.max(h);

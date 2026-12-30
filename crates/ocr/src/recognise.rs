@@ -91,7 +91,7 @@ impl Turner {
         Turner { network }
     }
 
-    pub fn turn(&mut self, images: &mut [Mat]) -> Result<()> {
+    pub fn turn(&self, images: &mut [Mat]) -> Result<()> {
         for batch in batches(images) {
             let input = stack(batch.iter().map(|&i| &images[i]), Self::WIDTH)?;
             let shape = [batch.len(), 3, HEIGHT, Self::WIDTH];
@@ -119,13 +119,16 @@ pub struct Recogniser {
 
 impl Recogniser {
     /// Narrower batches are padded to this width.
-    const WIDTH: f64 = 320.0;
+    const WIDTH: usize = 320;
+    /// On a graphics card, wider ones are padded to a multiple of this, as it takes long over each
+    /// shape that is new to it. Larger steps change more of what is read.
+    const STEP: usize = 64;
+    /// The card gets ready for the widths up to this, which nine in ten batches have.
+    const OFTEN: usize = 448;
 
     pub fn new(network: Network) -> Result<Recogniser> {
         let list = network
-            .session()
-            .metadata()?
-            .custom("character")
+            .note("character")?
             .context("the reading model lists no letters")?;
         let letters = ["blank"]
             .into_iter()
@@ -137,24 +140,38 @@ impl Recogniser {
     }
 
     /// The text in each image, and how sure it is.
-    pub fn read(&mut self, images: &[Mat]) -> Result<Vec<(String, f64)>> {
+    pub fn read(&self, images: &[Mat]) -> Result<Vec<(String, f64)>> {
         let mut texts = vec![(String::new(), 0.0); images.len()];
         for batch in batches(images) {
             let widest = batch
                 .iter()
                 .map(|&i| aspect(&images[i]))
-                .fold(Self::WIDTH / HEIGHT as f64, f64::max);
+                .fold(Self::WIDTH as f64 / HEIGHT as f64, f64::max);
             let width = (HEIGHT as f64 * widest) as usize;
-            let input = stack(batch.iter().map(|&i| &images[i]), width)?;
-            let shape = [batch.len(), 3, HEIGHT, width];
+            let on_card = self.network.on_card();
+            let width = if on_card {
+                width.next_multiple_of(Self::STEP)
+            } else {
+                width
+            };
+            let mut input = stack(batch.iter().map(|&i| &images[i]), width)?;
             let letters = &self.letters;
-            let read = self.network.run(shape, &input, |shape, scores| {
+            let take = |shape: &[i64], scores: &[f32]| {
                 let (steps, kinds) = (shape[1] as usize, shape[2] as usize);
                 scores
                     .chunks_exact(steps * kinds)
+                    .take(batch.len())
                     .map(|scores| decode(scores.chunks_exact(kinds), letters))
                     .collect::<Result<Vec<_>>>()
-            })?;
+            };
+            let read = if on_card && width <= Self::OFTEN {
+                input.resize(BATCH * 3 * HEIGHT * width, 0.0); // blank lines make up the number
+                let shape = [BATCH, 3, HEIGHT, width];
+                self.network.run_often(shape, &input, take)?
+            } else {
+                let shape = [batch.len(), 3, HEIGHT, width];
+                self.network.run(shape, &input, take)?
+            };
             for (&i, text) in batch.iter().zip(read) {
                 texts[i] = text;
             }

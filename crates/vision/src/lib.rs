@@ -7,6 +7,7 @@ pub mod detector;
 pub mod face;
 pub mod files;
 pub mod images;
+mod lanes;
 mod numbers;
 pub mod outlines;
 mod pixels;
