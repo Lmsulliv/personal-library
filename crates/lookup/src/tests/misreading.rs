@@ -170,3 +170,53 @@ fn the_start_of_a_title_will_do_beside_its_author() {
         assert!(book.is_none_or(|b| b.title != "Mistborn"), "{texts:?}");
     }
 }
+
+/// What a spine is taken for between two books by Rick Riordan.
+fn beside_riordan(texts: &[&str]) -> Option<Book> {
+    let of = |title: &str| volume(title, "Rick Riordan", "K", "Kane Chronicles", 1);
+    let docs = vec![
+        doc("The Lost Hero", "Rick Riordan"),
+        doc("The Titan's Curse", "Rick Riordan"),
+        doc("The Lightning Thief", "Rick Riordan"),
+        doc("Rick Riordan", "Rick Riordan"),
+        of("The Red Pyramid"),
+        of("Kane Chronicles"),
+    ];
+    let place = |x: f64| Region::new([x, 0.0, x + 40.0, 300.0], vec![]);
+    let mut middle = place(50.0);
+    let lines = texts.iter().enumerate();
+    middle.lines = lines
+        .map(|(i, t)| line(t, 55.0 + 12.0 * i as f64, 20.0, 10.0, 200.0))
+        .collect();
+    let known = |i: usize| Some(book(&docs[i], 0.9));
+    let found = vec![
+        (place(0.0), known(0)),
+        (middle, None),
+        (place(100.0), known(4)),
+    ];
+    second_look(Arc::new(ShelfLibrary(docs)), found).swap_remove(1)
+}
+
+#[test]
+fn badly_read_titles_are_compared_with_books_by_authors_around_them() {
+    for (texts, title) in [
+        (&["011", "FHE TIRAN'T CURSE"][..], "The Titan's Curse"),
+        (&["TNTHE", "LICHINING THEP"], "The Lightning Thief"),
+    ] {
+        let book = beside_riordan(texts).unwrap();
+        assert!(book.title == title && book.is_guess(), "{book:?}");
+        assert!(book.reason.contains("same author"), "{book:?}");
+    }
+    // Not what is like none of them, or only says who wrote it or which series it is from, nor a
+    // misread and small part of a longer text.
+    for texts in [
+        &["GARDEN KITCHENS"][..],
+        &["RICK RIORDON"],
+        &["KANE CHRONIGLES"],
+        &["FHE TIRAN'T CURSE", "A HISTORY OF SHIPBUILDING IN NORWAY"],
+    ] {
+        let book = beside_riordan(texts);
+        let read = |b: &Book| !b.is_guess() || b.reason.starts_with("partly matches");
+        assert!(!book.as_ref().is_some_and(read), "{texts:?}: {book:?}");
+    }
+}

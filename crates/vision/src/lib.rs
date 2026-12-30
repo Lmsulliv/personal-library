@@ -16,4 +16,4 @@ mod slant;
 mod spines;
 pub mod stitch;
 
-pub use reader::Reader;
+pub use reader::{Closer, Reader};

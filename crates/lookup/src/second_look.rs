@@ -74,6 +74,7 @@ type Label = (Kind, String);
 /// 8. Works out which volume is which in a row from one series.
 /// 9. Guesses what is left, from partial text, series and volume numbers,
 ///    spine colours, and neighbouring books.
+/// 10. Compares text that is hard to read with all books by the authors around it.
 ///
 /// Books remembered from earlier scans vouch too, but more weakly: they only
 /// back up what some text here already suggests, and can only confirm a book
@@ -96,6 +97,10 @@ pub struct SecondLook {
     readings: Mutex<HashMap<Lettering, Reading>>,
     /// The numbered series that names on spines may be, likeliest first.
     named: Mutex<HashMap<String, Vec<Arc<Set>>>>,
+    /// The books to compare text with that is hard to read, by an author and series.
+    shelves: Mutex<HashMap<Vec<String>, Arc<Vec<Kin>>>>,
+    /// Whether to compare spines with the pictures of covers, which have to be downloaded.
+    covers: bool,
 }
 
 /// See `SecondLook::readings`.
@@ -129,6 +134,24 @@ impl SecondLook {
             past: HashMap::new(),
             readings: Mutex::default(),
             named: Mutex::default(),
+            shelves: Mutex::default(),
+            covers: true,
+        }
+    }
+
+    /// Another one with the same catalogues, for trying other readings of a scene at the same time.
+    /// It knows the series and authors that were looked up here, and does without pictures of covers.
+    pub fn sibling(&self) -> SecondLook {
+        SecondLook {
+            covers: false,
+            named: Mutex::new(locked(&self.named).clone()),
+            shelves: Mutex::new(locked(&self.shelves).clone()),
+            ..SecondLook::new(
+                self.library.clone(),
+                self.guessing,
+                self.memory.clone(),
+                self.backup.clone(),
+            )
         }
     }
 
@@ -139,7 +162,12 @@ impl SecondLook {
         blanks: bool,
         scene: Option<&dyn Scene>,
     ) -> Result<Vec<Found>> {
+        /// Authors whose books to remember from one scene to the next.
+        const MOST_SHELVES: usize = 300;
         locked(&self.readings).clear();
+        if locked(&self.shelves).len() > MOST_SHELVES {
+            locked(&self.shelves).clear();
+        }
         let mut found = self.split(found)?;
         let here: HashSet<Vec<String>> = found
             .iter()
@@ -177,6 +205,7 @@ impl SecondLook {
         self.number(&mut found, false)?;
         if self.guessing {
             self.guess(&mut found, blanks)?;
+            self.kin(&mut found)?;
             self.number(&mut found, true)?;
             reinforce(&mut found);
             self.volumes(&mut found, scene)?;
@@ -1039,20 +1068,28 @@ impl SecondLook {
         let answers: HashMap<usize, _> = searches.iter().map(|(i, _)| *i).zip(answers).collect();
         // Each with how well it fits, and what it could have in common with others.
         let mut maybe: BTreeMap<usize, Vec<(f64, Book, BTreeSet<Label>)>> = BTreeMap::new();
-        for (&i, region) in &open {
-            let found = answers.get(&i).into_iter().flat_map(|docs| books(docs));
+        let spines: Vec<(&usize, &Region)> = open.iter().collect();
+        let compare = |n: usize| -> Vec<(f64, Book, BTreeSet<Label>)> {
+            let (i, region) = spines[n];
+            let found = answers.get(i).into_iter().flat_map(|docs| books(docs));
             let found = found
                 .chain(self.recalled.values().cloned())
                 .map(|b| (fit(&b, region), b));
             let likely = found.filter(|(fit, _)| *fit >= 0.8);
-            maybe.insert(
-                i,
-                likely
-                    .map(|(fit, b)| (fit, labels(&b), b))
-                    .map(|(f, l, b)| (f, b, l))
-                    .collect(),
-            );
-        }
+            likely
+                .map(|(fit, b)| (fit, labels(&b), b))
+                .map(|(f, l, b)| (f, b, l))
+                .collect()
+        };
+        together(
+            spines.len(),
+            self.library.at_once(),
+            compare,
+            |n, likely| {
+                maybe.insert(*spines[n].0, likely);
+                true
+            },
+        );
 
         let texts: Vec<Vec<String>> = out
             .iter()
@@ -1433,7 +1470,13 @@ impl SecondLook {
             let region = &found[open[n]].0;
             self.by_text(region, &neighbours(region, sure))
         };
-        together(open.len(), AT_ONCE, look, |n, guess| {
+        // Covers come from a website, which should not get more requests at a time.
+        let at_once = if self.covers {
+            AT_ONCE
+        } else {
+            self.library.at_once()
+        };
+        together(open.len(), at_once, look, |n, guess| {
             texts.insert(open[n], guess);
             true
         });
@@ -1812,8 +1855,8 @@ impl SecondLook {
             .filter(|b| (best - 0.08..=best).contains(&b.confidence))
             .take(4)
             .collect();
-        if close.len() < 2 {
-            return Ok(close.pop());
+        if close.len() < 2 || !self.covers {
+            return Ok(first_max(close, |b| b.confidence));
         }
         // Cover pictures are often of another edition, so colour only settles
         // near-ties: it moves a score by at most 0.05.
@@ -1833,6 +1876,127 @@ impl SecondLook {
             }
         }
         Ok(first_max(close, |b| b.confidence))
+    }
+
+    /// Compare what is still unclear with all books by the authors, and in the series, that stand
+    /// around it. Those are so few that the text may be further off than if it could be any book:
+    /// beside others by Rick Riordan, "FHE TIRAN'T CURSE" can only be "The Titan's Curse".
+    fn kin(&self, found: &mut [Found]) -> Result<()> {
+        // What the first round finds may be what the second needs.
+        for _ in 0..2 {
+            let known: Vec<(Region, Book)> = found
+                .iter()
+                .filter_map(|(r, b)| Some((r.clone(), b.clone().filter(own_text)?)))
+                .collect();
+            let settled = |b: &Book| {
+                !b.is_guess()
+                    || b.reason.starts_with("spine shows")
+                    || b.reason.contains("best fit")
+                    || b.reason.contains("would fit between")
+                    || b.reason.contains("the name of a series")
+            };
+            let look = |i: usize| -> Result<Option<Book>> {
+                let (region, book) = &found[i];
+                if region.isbn.is_some() || book.as_ref().is_some_and(settled) {
+                    return Ok(None);
+                }
+                let around: Vec<&Book> = by_distance(region, &known)
+                    .into_iter()
+                    .filter(|(r, _)| r.id != region.id)
+                    .map(|(_, b)| b)
+                    .collect();
+                let old = book.as_ref().filter(|b| own_text(b));
+                if old.is_some_and(|b| link(b, &around).0 >= 0.25) {
+                    return Ok(None);
+                }
+                let texts = whole_texts(&without_blurbs(region));
+                let least = old.map_or(0.0, |b| Kin::new(b.clone()).fit(&texts));
+                let akin = self.akin(&texts, &around)?;
+                Ok(akin.filter(|(fit, _)| *fit >= least).map(|(_, new)| new))
+            };
+            let better = all(found.len(), self.library.at_once(), look)?;
+            if better.iter().all(Option::is_none) {
+                break;
+            }
+            for ((_, book), new) in found.iter_mut().zip(better) {
+                *book = new.or(book.take());
+            }
+        }
+        Ok(())
+    }
+
+    /// The books by the author of one and in its series.
+    fn shelf(&self, book: &Book) -> Result<Arc<Vec<Kin>>> {
+        let series = book.series.iter().take(2).map(|s| s.key.clone());
+        let name: Vec<String> = book
+            .authors
+            .first()
+            .cloned()
+            .into_iter()
+            .chain(series)
+            .collect();
+        if let Some(shelf) = locked(&self.shelves).get(&name) {
+            return Ok(shelf.clone());
+        }
+        let books = self.related(book)?.into_iter().filter(tells_volume);
+        let shelf = Arc::new(books.map(Kin::new).collect::<Vec<_>>());
+        locked(&self.shelves).insert(name, shelf.clone());
+        Ok(shelf)
+    }
+
+    /// The one book by an author or in a series around a spine that its text looks like, and how
+    /// much.
+    fn akin(&self, texts: &[Vec<String>], around: &[&Book]) -> Result<Option<(f64, Book)>> {
+        /// How many authors to go through, the nearest first.
+        const AUTHORS: usize = 12;
+        /// How well the text has to fit, and how much better than any other title.
+        const LEAST: f64 = 103.0;
+        const APART: f64 = 10.0;
+        if texts.is_empty() {
+            return Ok(None);
+        }
+        let mut near: IndexMap<&str, &Book> = IndexMap::new();
+        for book in around {
+            if let Some(author) = book.authors.first()
+                && near.len() < AUTHORS
+            {
+                near.entry(author).or_insert(book);
+            }
+        }
+        // "Fablehaven" would fit all spines of that set.
+        let of_series: BTreeSet<String> = (around.iter().flat_map(|b| &b.series))
+            .map(|s| bare(&s.name))
+            .collect();
+        let mut shelves = Vec::with_capacity(near.len());
+        for book in near.values() {
+            shelves.push((*book, self.shelf(book)?));
+        }
+        let fits = shelves.iter().flat_map(|(near, books)| {
+            let books = books.iter();
+            let books = books.filter(|kin| !of_series.contains(&bare(&kin.book.title)));
+            books.map(|kin| (kin.fit(texts), &kin.book, *near))
+        });
+        let fits: Vec<(f64, &Book, &Book)> = fits.collect();
+        let Some(&(fit, book, near)) = first_max(&fits, |(fit, ..)| *fit) else {
+            return Ok(None);
+        };
+        let this = bare(&book.title);
+        let rival = fits.iter().filter(|(_, b, _)| {
+            let title = bare(&b.title);
+            !title.contains(&this) && !this.contains(&title)
+        });
+        let rival = rival.map(|(fit, ..)| *fit).fold(0.0, f64::max);
+        if fit < LEAST || fit - rival < APART {
+            return Ok(None);
+        }
+        let (linked, why) = link(book, &[near]);
+        let guess = Book {
+            confidence: round_to((0.3 * fit / 100.0 + linked).min(0.7), 2),
+            isbn: None,
+            reason: format!("partly matches the text; {why}"),
+            ..book.clone()
+        };
+        Ok(Some((fit, guess)))
     }
 
     /// A book whose title cannot be read: use series order, a volume number,
@@ -2261,6 +2425,86 @@ fn fit(book: &Book, region: &Region) -> f64 {
         .cloned()
         .collect();
     likeness(&book.title, &names, &without_blurbs(region))
+}
+
+/// A book by an author who is on the shelf, for comparing with text that is hard to read.
+struct Kin {
+    book: Book,
+    /// Its title without spaces, with and without what is often left out.
+    titles: Vec<String>,
+    names: Vec<String>,
+}
+
+impl Kin {
+    fn new(book: Book) -> Kin {
+        let forms = |title: &str| {
+            let words = words(title);
+            let skip = usize::from(words.len() > 1 && is_stopword(&words[0]));
+            [words.concat(), words[skip..].concat()]
+        };
+        let names = names_on(&book);
+        // Not "Joseph Brodsky" for "Joseph Brodsky: Selected Poems".
+        let telling = |title: &&str| words(title).iter().any(|w| !names.contains(w));
+        let main = main_title(&book.title).filter(telling);
+        let main = main.into_iter().flat_map(forms);
+        let titles = distinct(forms(&book.title).into_iter().chain(main));
+        Kin {
+            titles: titles.into_iter().filter(|t| length(t) >= 4).collect(),
+            names,
+            book,
+        }
+    }
+
+    /// How much the title is like some text as a whole. 100 is about what chance can do among a few
+    /// hundred titles; the shorter the text, the more alike it has to be.
+    fn fit(&self, texts: &[Vec<String>]) -> f64 {
+        let mut best = 0.0;
+        for text in texts {
+            let of_name = |w: &&String| {
+                length(w) >= 4 && self.names.iter().any(|n| fuzz::ratio(w, n) >= 70.0)
+            };
+            let title: String = text.iter().filter(|w| !of_name(w)).cloned().collect();
+            for text in [title, text.concat()].iter().filter(|t| length(t) >= 4) {
+                for wanted in &self.titles {
+                    let ratio = fuzz::ratio(wanted, text);
+                    if ratio < 50.0 {
+                        continue; // the rest takes longer, and can't make up for that
+                    }
+                    let (this, that) = (
+                        fuzz::misreading(wanted, text),
+                        fuzz::misreading(text, wanted),
+                    );
+                    let letters = length(wanted).min(length(text)) as f64;
+                    let need = (100.0 - 3.0 * letters).clamp(58.0, 88.0);
+                    best = f64::max(best, 50.0 * (ratio + this.min(that)) / need);
+                }
+            }
+        }
+        best
+    }
+}
+
+/// The words of a text in the orders in which its lines may belong, and of each line that has most
+/// of the letters by itself.
+fn whole_texts(lines: &[Line]) -> Vec<Vec<String>> {
+    let all: usize = lines.iter().map(letters_on).sum();
+    if all < 4 {
+        return Vec::new();
+    }
+    let turns =
+        (0..lines.len()).map(|first| line_words(&[&lines[first..], &lines[..first]].concat()));
+    let long = lines.iter().filter(|l| 2 * letters_on(l) > all);
+    let long = long.map(|l| line_words(std::slice::from_ref(l)));
+    turns.chain(long).collect()
+}
+
+/// Whether a title says more than which series the book is from, or who wrote it: "Maximum Ride,
+/// Vol. 3" would fit all spines of a set, and "Joseph Brodsky" all books by him.
+fn tells_volume(book: &Book) -> bool {
+    let named = names_on(book);
+    let title = words(&book.title);
+    !title.iter().any(|w| is_number(w, 4))
+        && !title.iter().all(|w| named.contains(w) || is_stopword(w))
 }
 
 /// What this book could have in common with others.

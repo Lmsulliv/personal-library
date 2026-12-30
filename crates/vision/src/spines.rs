@@ -9,7 +9,8 @@
 use anyhow::Result;
 use bookspotter_core::Region;
 use opencv::core::{
-    CV_8UC3, Mat, Point2f, Rect as Pixels, Scalar, Size, Vector, perspective_transform,
+    CV_8UC3, Mat, Point2f, Rect as Pixels, Scalar, Size, Vector, merge, perspective_transform,
+    split,
 };
 use opencv::{imgproc, prelude::*};
 
@@ -26,7 +27,12 @@ const ACROSS: f64 = 96.0;
 /// Covers and other shapes less long than this are read well enough in the photo.
 const LONG: f64 = 2.0;
 const MOST_ZOOM: f64 = 6.0;
+/// Other ways to look at a spine that is hard to read: how thick it is made, and whether its contrast
+/// is raised. Each by itself reads about as many as the usual one, but not the same ones.
+pub const OTHER_LOOKS: [(f64, bool); 2] = [(96.0, false), (64.0, true)];
 const THINNEST: f64 = 6.0;
+/// The same for a second look at one on which no text was found.
+const BLANK: f64 = 18.0;
 const SHEET: i32 = 1536;
 /// The text finder enlarges images that are lower than this.
 const LOWEST: i32 = 736;
@@ -118,33 +124,84 @@ fn point([x, y]: [f64; 2]) -> Point2f {
 pub fn sheets(image: &Mat, regions: &[Region]) -> Result<Vec<Sheet>> {
     let (mut strips, mut enlarged) = (Vec::new(), Vec::new());
     for (i, region) in regions.iter().enumerate() {
-        let [x1, y1, x2, y2] = region.bbox;
-        let quad = region
-            .corners
-            .unwrap_or([[x1, y1], [x2, y1], [x2, y2], [x1, y2]]);
-        let [a, b, c, d] = quad;
-        let side = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
-        let (wide, high) = (
-            (side(a, b) + side(d, c)) / 2.0,
-            (side(a, d) + side(b, c)) / 2.0,
-        );
-        if wide.min(high) < THINNEST || wide.max(high) < LONG * wide.min(high) {
+        let Some((quad, [wide, high])) = spine(region) else {
             continue;
-        }
-        let quad = grown(quad, SLACK * wide.min(high));
+        };
         if high > wide {
             // Level for a title that runs down the spine, and as it stands for one across it.
             let [a, b, c, d] = quad;
-            strips.push(strip(image, i, [b, c, d, a], [high, wide], Pose::Laid)?);
-            strips.push(strip(image, i, quad, [wide, high], Pose::Standing)?);
-            enlarged.push(strip(image, i, quad, [wide, high], Pose::Enlarged)?);
+            let laid = [b, c, d, a];
+            strips.push(strip(image, i, laid, [high, wide], Pose::Laid, THICK)?);
+            strips.push(strip(image, i, quad, [wide, high], Pose::Standing, THICK)?);
+            enlarged.push(strip(image, i, quad, [wide, high], Pose::Enlarged, ACROSS)?);
         } else {
-            strips.push(strip(image, i, quad, [wide, high], Pose::Flat)?);
+            strips.push(strip(image, i, quad, [wide, high], Pose::Flat, THICK)?);
         }
     }
     let mut sheets = pack(strips)?;
     sheets.extend(pack(enlarged)?);
     Ok(sheets)
+}
+
+/// Every spine among the regions laid level, in one of the `OTHER_LOOKS`. One that showed no text
+/// before seldom does now, so those are only enlarged, and not if they are thin.
+pub fn other_sheets(
+    image: &Mat,
+    regions: &[Region],
+    (thick, clear): (f64, bool),
+) -> Result<Vec<Sheet>> {
+    let mut strips = Vec::new();
+    for (i, region) in regions.iter().enumerate() {
+        let Some((quad, [wide, high])) = spine(region) else {
+            continue;
+        };
+        if region.lines.is_empty() && (clear || wide.min(high) < BLANK) {
+            continue;
+        }
+        let mut strip = if high > wide {
+            let [a, b, c, d] = quad;
+            strip(image, i, [b, c, d, a], [high, wide], Pose::Laid, thick)?
+        } else {
+            strip(image, i, quad, [wide, high], Pose::Flat, thick)?
+        };
+        if clear {
+            strip.image = clearer(&strip.image)?;
+        }
+        strips.push(strip);
+    }
+    pack(strips)
+}
+
+/// The corners of a spine with a little around it, and about how wide and high it is. None if it is
+/// too thin to read, or isn't a spine.
+fn spine(region: &Region) -> Option<(Quad, [f64; 2])> {
+    let [x1, y1, x2, y2] = region.bbox;
+    let quad = region
+        .corners
+        .unwrap_or([[x1, y1], [x2, y1], [x2, y2], [x1, y2]]);
+    let [a, b, c, d] = quad;
+    let side = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+    let (wide, high) = (
+        (side(a, b) + side(d, c)) / 2.0,
+        (side(a, d) + side(b, c)) / 2.0,
+    );
+    if wide.min(high) < THINNEST || wide.max(high) < LONG * wide.min(high) {
+        return None;
+    }
+    Some((grown(quad, SLACK * wide.min(high)), [wide, high]))
+}
+
+/// Raise the contrast of each part of a spine by itself, leaving its colours.
+fn clearer(image: &Mat) -> Result<Mat> {
+    let (mut lab, mut light, mut out) = (Mat::default(), Mat::default(), Mat::default());
+    imgproc::cvt_color_def(image, &mut lab, imgproc::COLOR_BGR2Lab)?;
+    let mut channels = Vector::<Mat>::new();
+    split(&lab, &mut channels)?;
+    imgproc::create_clahe(3.0, Size::new(8, 1))?.apply(&channels.get(0)?, &mut light)?;
+    channels.set(0, light)?;
+    merge(&channels, &mut lab)?;
+    imgproc::cvt_color_def(&lab, &mut out, imgproc::COLOR_Lab2BGR)?;
+    Ok(out)
 }
 
 /// Move each corner outwards along both of its sides.
@@ -168,13 +225,9 @@ fn strip(
     from: Quad,
     [wide, high]: [f64; 2],
     pose: Pose,
+    thick: f64,
 ) -> Result<Strip> {
     let most = f64::from(SHEET - 2 * GAP);
-    let thick = if pose == Pose::Enlarged {
-        ACROSS
-    } else {
-        THICK
-    };
     let zoom = (thick / wide.min(high))
         .min(MOST_ZOOM)
         .min(most / wide.max(high));
@@ -389,6 +442,49 @@ mod tests {
         }
         assert!(count[..150].iter().all(|&n| n == 3));
         assert_eq!(count[150..], [1, 0, 0]);
+    }
+
+    #[test]
+    fn other_looks_lay_each_spine_level_once() {
+        let mut image = plain(900, 600);
+        let mark = Point::new(315, 100);
+        let red_ink = Scalar::new(0.0, 0.0, 255.0, 0.0);
+        imgproc::circle(&mut image, mark, 5, red_ink, -1, imgproc::LINE_8, 0).unwrap();
+        let regions = [
+            upright(300.0, 50.0, 30.0, 300.0),
+            upright(400.0, 50.0, 200.0, 300.0), // a cover
+            upright(20.0, 500.0, 300.0, 30.0),  // lying flat
+        ];
+        let title = bookspotter_core::Line::from_box("TITLE", 0.0, 0.0, 50.0, 10.0);
+        let regions = regions.map(|r| Region {
+            lines: vec![title.clone()],
+            ..r
+        });
+        for look in OTHER_LOOKS {
+            let sheets = other_sheets(&image, &regions, look).unwrap();
+            let places: Vec<&Place> = sheets.iter().flat_map(|s| &s.places).collect();
+            let mut poses: Vec<_> = places.iter().map(|p| (p.region, p.pose)).collect();
+            poses.sort_by_key(|p| p.0);
+            assert_eq!(poses, [(0, Pose::Laid), (2, Pose::Flat)]);
+            assert!(places.iter().all(|p| p.on.width > 5 * p.on.height));
+            assert!(places.iter().all(|p| f64::from(p.on.height) == look.0));
+            // What is read there is put back where it is in the photo.
+            let place = places.iter().find(|p| p.region == 0).unwrap();
+            let [x, y] = red(&sheets[0], place.on);
+            let spot = [[x, y]; 4];
+            let (_, back) = sheets[0].locate(spot).unwrap().unwrap();
+            assert!((back[0][0] - 315.0).abs() < 1.5 && (back[0][1] - 100.0).abs() < 1.5);
+        }
+        // Without text, only the enlarged look, and only if there is something to enlarge.
+        let blank = [
+            upright(300.0, 50.0, 30.0, 300.0),
+            upright(340.0, 50.0, 12.0, 300.0),
+        ];
+        let count = OTHER_LOOKS.map(|look| {
+            let sheets = other_sheets(&image, &blank, look).unwrap();
+            sheets.iter().map(|s| s.places.len()).sum::<usize>()
+        });
+        assert_eq!(count, [1, 0]);
     }
 
     #[test]

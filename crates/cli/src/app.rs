@@ -1,20 +1,20 @@
 //! One run of the program: every source goes through here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread;
 
 use anyhow::{Context, Result, bail, ensure};
-use bookspotter_core::matching::identity;
+use bookspotter_core::matching::{bare, identity};
 use bookspotter_core::shelf::Shelved;
 use bookspotter_core::{Book, Found, Look, Rect, Region, Tint, log};
 use bookspotter_lookup::{
     Catalogue, CoverColours, Hardcover, LocalLibrary, Memory, OpenLibrary, SavedLookups, Scene,
     SecondLook,
 };
-use bookspotter_vision::{Reader, colour, files, images};
+use bookspotter_vision::{Closer, Reader, colour, files, images};
 use opencv::core::{Mat, Vector};
 use opencv::prelude::*;
 use opencv::{imgcodecs, videoio};
@@ -49,6 +49,8 @@ pub struct Options {
 pub struct App {
     pub options: Options,
     pub reader: Mutex<Reader>,
+    /// Set once a photo was read. The reader itself is mostly busy with the next photo.
+    closer: OnceLock<Closer>,
     pub library: Arc<OpenLibrary>,
     pub second_look: Mutex<SecondLook>,
     pub results: Mutex<Results>,
@@ -172,6 +174,43 @@ fn keep_better(found: &mut [Found], trial: Vec<Found>) {
         if better {
             found[i] = (region, Some(book));
         }
+    }
+}
+
+/// Take over what other readings of the same spines say, each tried by itself. With more readings
+/// there are more chances for one to look like some other book, so a short title only counts as sure
+/// if several agree on it, and a series' name, which all its spines may show, never does.
+fn keep_agreed(found: &mut [Found], mut trials: Vec<Vec<Found>>) {
+    let title = |book: &Option<Book>| book.as_ref().map(|b| bare(&b.title));
+    let mut names: HashMap<u64, Vec<String>> = HashMap::new();
+    let mut series: HashSet<String> = HashSet::new();
+    for (region, book) in found.iter().chain(trials.iter().flatten()) {
+        names.entry(region.id).or_default().extend(title(book));
+        series.extend(book.iter().flat_map(|b| &b.series).map(|s| bare(&s.name)));
+    }
+    for (region, book) in trials.iter_mut().flatten() {
+        let Some(name) = title(book) else { continue };
+        let agree = names[&region.id].iter().filter(|n| **n == name).count();
+        let letters = match agree {
+            0 | 1 => 10,
+            2 => 6,
+            _ => 0,
+        };
+        if let Some(book) = book.as_mut().filter(|b| !b.is_guess())
+            && (series.contains(&name) || name.chars().count() < letters)
+        {
+            let why = if series.contains(&name) {
+                "this may only be the name of its series"
+            } else {
+                "not every reading of it agrees"
+            };
+            book.confidence = book.confidence.min(0.6);
+            book.reason = format!("partly matches the text; {why}");
+            (book.basis, book.isbn) = (String::new(), None);
+        }
+    }
+    for trial in trials {
+        keep_better(found, trial);
     }
 }
 
@@ -300,6 +339,7 @@ impl App {
         Ok(App {
             options,
             reader: Mutex::new(reader),
+            closer: OnceLock::new(),
             library,
             second_look: Mutex::new(second_look),
             results: Mutex::new(results),
@@ -327,9 +367,54 @@ impl App {
         still: bool,
     ) -> Result<Vec<Found>> {
         let found = self.identify(image, regions, source, still, true)?;
-        let found = self.look_again(image, found, source, detail);
+        let mut found = self.look_again(image, found, source, detail);
+        if still
+            && detail
+            && let Err(e) = self.look_closer(image, &mut found, source)
+        {
+            self.count_error();
+            log(format!("  could not look closer at some spines: {e:#}"));
+        }
         self.report_books(&found, source)?;
         Ok(found)
+    }
+
+    /// Read the spines that are still unsure in other ways, and try each with the books around it.
+    /// Only with a catalogue on this computer, as it takes many lookups.
+    fn look_closer(&self, image: &Mat, found: &mut [Found], source: &str) -> Result<()> {
+        let (Some(closer), Some(_)) = (self.closer.get(), self.library.local()) else {
+            return Ok(());
+        };
+        let open = found.iter().filter(|(r, b)| !sure(b) && r.isbn.is_none());
+        let open: Vec<Region> = open.map(|(r, _)| r.clone()).collect();
+        if open.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<u64> = open.iter().map(|r| r.id).collect();
+        let others = closer.read(image, &open)?;
+        let turns = others.iter().map(Vec::len).max().unwrap_or(0);
+        let trials: Vec<Vec<Found>> = thread::scope(|scope| {
+            let trials = (0..turns).filter_map(|turn| other_readings(found, &ids, &others, turn));
+            let threads: Vec<_> = trials
+                .map(|trial| {
+                    let mut second_look = lock(&self.second_look).sibling();
+                    scope.spawn(move || -> Result<Vec<Found>> {
+                        let (known, left): (Vec<_>, Vec<_>) =
+                            trial.into_iter().partition(|(_, b)| sure(b));
+                        let left = left.into_iter().map(|(r, _)| r).collect();
+                        let mut trial = self.identify(image, left, source, false, false)?;
+                        trial.extend(known);
+                        Ok(second_look.look(&trial, true, None)?)
+                    })
+                })
+                .collect();
+            let done = threads
+                .into_iter()
+                .map(|t| t.join().expect("a trial panicked"));
+            done.collect::<Result<_>>()
+        })?;
+        keep_agreed(found, trials);
+        Ok(())
     }
 
     fn report_books(&self, found: &[Found], source: &str) -> Result<()> {
@@ -480,7 +565,11 @@ impl App {
 
     fn read(&self, photo: &Photo) -> Result<(Mat, Vec<Region>)> {
         let image = images::load_image(&photo.place)?;
-        let regions = lock(&self.reader).read(&image, true)?;
+        let mut reader = lock(&self.reader);
+        let regions = reader.read(&image, true)?;
+        if self.closer.get().is_none() {
+            let _ = self.closer.set(reader.closer()?);
+        }
         Ok((image, regions))
     }
 
@@ -845,6 +934,8 @@ pub fn run_sources(app: &Arc<App>, shelves: &[Vec<String>], sources: &[String]) 
 mod tests {
     use std::time::Duration;
 
+    use bookspotter_core::Series;
+
     use super::*;
 
     #[test]
@@ -897,6 +988,42 @@ mod tests {
         assert_eq!((region.id, best.title.as_str()), (own[1].id, "Dune"));
         assert_eq!(surest(&all[..2]).unwrap().1.title, "Emma");
         assert!(surest(&all[3..]).is_none()); // only a guess
+    }
+
+    #[test]
+    fn short_titles_need_readings_that_agree() {
+        let region = || Region::new([0.0, 0.0, 10.0, 90.0], vec![]);
+        let mut found: Vec<Found> = (0..6).map(|_| (region(), None)).collect();
+        found[3].1 = Some(book("The Reaper", 0.5, "a hunch"));
+        let mut volume = book("Exile", 0.9, "");
+        volume.series = vec![Series {
+            key: "K".into(),
+            name: "Keeper of the Lost Cities".into(),
+            position: "2".into(),
+        }];
+        found[5].1 = Some(volume);
+        let as_read = |books: [Option<Book>; 5]| -> Vec<Found> {
+            let regions = found.iter().map(|(r, _)| r.clone());
+            regions.zip(books).collect()
+        };
+        let sure = |title: &str| Some(book(title, 0.75, ""));
+        let (long, series) = ("Therapy with Substance", "Keeper of the Lost Cities");
+        let (max, dune, reaper) = (sure("Max"), sure("Dune"), sure("Reaper"));
+        let trials = vec![
+            as_read([max, sure(long), dune.clone(), reaper, sure(series)]),
+            as_read([None, None, dune, None, sure(series)]),
+        ];
+        keep_agreed(&mut found, trials);
+        let got = found[..5].iter().map(|(_, b)| b.as_ref().unwrap());
+        let got: Vec<(&str, bool)> = got.map(|b| (b.title.as_str(), b.is_guess())).collect();
+        let want = [
+            ("Max", true),
+            (long, false),
+            ("Dune", true),
+            ("Reaper", false),
+            (series, true),
+        ];
+        assert_eq!(got, want);
     }
 
     #[test]

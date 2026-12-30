@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 use bookspotter_core::grouping::{
@@ -33,12 +34,12 @@ use crate::spines::{self, Pose, on_end};
 struct TextReader {
     /// The folder with the models; None for the usual one, to which missing ones are downloaded.
     models: Option<PathBuf>,
-    small: Option<Ocr>,
-    medium: Option<Ocr>,
+    small: Option<Arc<Ocr>>,
+    medium: Option<Arc<Ocr>>,
 }
 
 impl TextReader {
-    fn get(&mut self, detail: bool) -> Result<&Ocr> {
+    fn get(&mut self, detail: bool) -> Result<&Arc<Ocr>> {
         let (slot, networks) = if detail {
             (&mut self.medium, Networks::Medium)
         } else {
@@ -51,7 +52,58 @@ impl TextReader {
             Some(folder) => Ocr::new(folder, networks)?,
             None => Ocr::new(&ocr_models(networks)?, networks)?,
         };
-        Ok(slot.insert(ocr))
+        Ok(slot.insert(Arc::new(ocr)))
+    }
+}
+
+/// Reads spines again that are hard to read. Apart from `Reader`, so that this can be done for one
+/// photo while that reads the next.
+#[derive(Clone)]
+pub struct Closer(Arc<Ocr>);
+
+impl Closer {
+    /// Other readings of spines, for each of `spines::OTHER_LOOKS`: made larger, or with more
+    /// contrast. Where one can't make out a title, another often can.
+    pub fn read(&self, image: &Mat, regions: &[Region]) -> Result<Vec<Vec<Region>>> {
+        let ocr = &self.0;
+        let mut sheets = Vec::new();
+        for (n, look) in spines::OTHER_LOOKS.into_iter().enumerate() {
+            let made = spines::other_sheets(image, regions, look)?;
+            sheets.extend(made.into_iter().map(|sheet| (n, sheet)));
+        }
+        let read = each(sheets.len(), |i| ocr.read(&sheets[i].1.image))?;
+        let mut found = vec![vec![Vec::new(); spines::OTHER_LOOKS.len()]; regions.len()];
+        for ((look, sheet), readings) in sheets.iter().zip(read) {
+            let mut places: BTreeMap<usize, Vec<Reading>> = BTreeMap::new();
+            for reading in readings {
+                if let Some((place, quad)) = sheet.locate(reading.quad)?
+                    && !on_end(reading.quad)
+                {
+                    let there = places.entry(sheet.region(place)).or_default();
+                    there.push(Reading { quad, ..reading });
+                }
+            }
+            for (region, readings) in places {
+                found[region][*look] = sound(readings);
+            }
+        }
+        let regions = regions.iter().zip(found).map(|(region, looks)| {
+            let [x1, y1, x2, y2] = region.straight();
+            let stands = y2 - y1 > x2 - x1;
+            // Words across a standing spine can't be read when it is laid level.
+            let across = region.lines.iter().filter(|l| stands && !l.vertical());
+            let across: Vec<Line> = across.cloned().collect();
+            let looks = looks.into_iter().filter(|lines| !lines.is_empty());
+            let looks = looks.map(|lines| {
+                let lines = lines.into_iter().map(|(line, _)| line);
+                Region {
+                    lines: lines.chain(across.iter().cloned()).collect(),
+                    ..region.clone()
+                }
+            });
+            looks.collect()
+        });
+        Ok(regions.collect())
     }
 }
 
@@ -254,6 +306,11 @@ impl Reader {
             region.lines = reread(before.collect(), again, spare);
         }
         Ok(())
+    }
+
+    /// What reads spines that are hard to read.
+    pub fn closer(&mut self) -> Result<Closer> {
+        Ok(Closer(self.text.get(true)?.clone()))
     }
 
     /// Boxes round books. `detail` looks at several scales, as a spine that is
@@ -653,6 +710,16 @@ mod tests {
             "{line:?}"
         );
         assert_eq!(regions[1].lines, [other]);
+        // The other looks find the title too, and keep what stands across the spine.
+        let across = Line::from_box("ELIOT", 205.0, 480.0, 30.0, 10.0);
+        regions[0].lines = vec![across.clone()];
+        let looks = reader.closer().unwrap();
+        let looks = looks.read(&image, &regions[..1]).unwrap();
+        assert_eq!(looks[0].len(), spines::OTHER_LOOKS.len());
+        for look in &looks[0] {
+            assert_eq!(look.text(), "MIDDLEMARCH / ELIOT");
+            assert_eq!((look.id, &look.lines[1]), (regions[0].id, &across));
+        }
     }
 
     /// A title down a drawn spine and its author across, with the real models if they are here.

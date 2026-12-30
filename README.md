@@ -198,6 +198,8 @@ day if you can, as books that were moved in between may be shown twice or not at
    - partly legible text that fits a book by the same author, in the same series, or on a
      similar subject to its neighbours
    - the author and the start of a title (`SANDERSON / MIST`), beside other books by that author
+   - badly misread text (`FHE TIRAN'T CURSE`), compared as a whole with all books by the authors and in the series
+     around it: those are few, so it may be further off than if it could be any book
    - its place on the shelf: the volume missing from a run (#1, #2, ?, #4), or the next one in it. The
      longer the run, the surer. What can be read on the spine then only has to resemble that title,
      and one odd word doesn't rule it out, but several do
@@ -214,6 +216,11 @@ day if you can, as books that were moved in between may be shown twice or not at
    title (reread enlarged), its colours relative to the rest of the row, and shelf order. This needs
    Open Library to list the series with volume numbers, and stays a guess unless the title is read.
    Images and video files use all three clues; live video uses only the text and order.
+
+10. With a copy of Open Library on this computer, the spines in images that are still not certain are read in two more
+    ways, much enlarged and with more contrast, and each reading goes through steps 3 to 9 with the known books around
+    it. The best answer counts. As more readings also give more chances to be wrong, a short title is only confirmed
+    if several of them agree, and the name of a series never is. This finds more books, but takes about a third longer.
 
 Guesses print as `[guess 60%]` with the reason, are outlined in orange with a `?`
 (confirmed books are green), and have `status` set to `guess` in saved files.
