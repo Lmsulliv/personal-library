@@ -8,6 +8,7 @@
 
 mod clipper;
 mod detect;
+mod network;
 mod recognise;
 mod sort;
 
@@ -16,16 +17,14 @@ use std::cmp::Ordering;
 use std::path::Path;
 use std::sync::Mutex;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use opencv::core::{BORDER_CONSTANT, Mat, Scalar, Size, Vec3b, copy_make_border};
 use opencv::imgproc::{COLOR_GRAY2BGR, cvt_color_def, resize_def};
 use opencv::prelude::*;
 use ort::environment::Environment;
-use ort::ep::CPU;
-use ort::logging::LogLevel;
-use ort::session::{Session, builder::GraphOptimizationLevel};
 
 use detect::Detector;
+pub use network::Network;
 use recognise::{Recogniser, Turner, crop};
 
 /// A line of text, how surely it was read, and its corners clockwise from where the text starts.
@@ -89,19 +88,6 @@ pub fn runtime() -> Result<&'static Environment> {
     Ok(shared.insert(Box::leak(Box::new(environment))))
 }
 
-/// Load a network, with the options that RapidOCR uses.
-pub fn session(model: &Path) -> Result<Session> {
-    let environment = runtime()?;
-    let load = || -> ort::Result<Session> {
-        Session::builder(environment)?
-            .with_log_level(LogLevel::Fatal)?
-            .with_optimization_level(GraphOptimizationLevel::All)?
-            .with_execution_providers([CPU::default().with_arena_allocator(false).build()])?
-            .commit_from_file(model)
-    };
-    load().with_context(|| format!("can't load {}", model.display()))
-}
-
 pub struct Ocr {
     detector: Detector,
     turner: Turner,
@@ -112,9 +98,9 @@ impl Ocr {
     /// `models` is the folder that holds the three model files.
     pub fn new(models: &Path, networks: Networks) -> Result<Ocr> {
         Ok(Ocr {
-            detector: Detector::new(session(&models.join(networks.detect()))?),
-            turner: Turner::new(session(&models.join(TURN))?),
-            recogniser: Recogniser::new(session(&models.join(networks.recognise()))?)?,
+            detector: Detector::new(Network::new(&models.join(networks.detect()))?),
+            turner: Turner::new(Network::on_processor(&models.join(TURN))?),
+            recogniser: Recogniser::new(Network::new(&models.join(networks.recognise()))?)?,
         })
     }
 

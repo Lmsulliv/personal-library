@@ -746,8 +746,12 @@ fn given(source: &str) -> Result<Vec<Given>> {
         }
         return Ok(vec![Given::Live(Source::Stream(source.to_owned()))]);
     }
-    let path = match (source.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+    // PowerShell, unlike other shells, passes ~ on as it is, and completes paths with \
+    let in_home = source
+        .strip_prefix("~/")
+        .or_else(|| source.strip_prefix("~\\").filter(|_| cfg!(windows)));
+    let path = match (in_home, std::env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(source),
     };
     if path.is_dir() {

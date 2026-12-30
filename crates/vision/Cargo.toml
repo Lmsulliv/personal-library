@@ -10,7 +10,6 @@ bookspotter-ocr.workspace = true
 anyhow.workspace = true
 libheif-rs = { version = "3", default-features = false, features = ["v1_21"] }
 opencv.workspace = true
-ort.workspace = true
 sha2 = "0.11"
 ureq = "3"
 

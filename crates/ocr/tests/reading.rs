@@ -14,7 +14,8 @@ fn with(networks: Networks) -> Option<Ocr> {
     let folder = std::env::var_os("BOOKSPOTTER_OCR_MODELS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            std::env::home_dir()
+                .unwrap_or_default()
                 .join(".cache/bookspotter/ocr-models")
         });
     if [networks.detect(), TURN, networks.recognise()]

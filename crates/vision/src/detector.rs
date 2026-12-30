@@ -5,10 +5,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, ensure};
 use bookspotter_core::Rect;
 use bookspotter_core::grouping::{Cuts, Find, GENERAL_CUTS, TRAINED_CUTS};
+use bookspotter_ocr::Network;
 use opencv::core::{Size, Vec3b};
 use opencv::{imgproc, prelude::*};
-use ort::session::Session;
-use ort::value::TensorRef;
 
 use crate::files::general_detector;
 use crate::pixels::{Image, resize};
@@ -23,7 +22,7 @@ const SAME: f32 = 0.6;
 /// weights. Only the "book" class is used.
 pub struct BookDetector {
     pub cuts: Cuts,
-    session: Session,
+    network: Network,
 }
 
 impl BookDetector {
@@ -32,8 +31,8 @@ impl BookDetector {
     /// The tuned detector if `trained` exists, else the general one (downloaded once).
     pub fn new(trained: &Path) -> Result<BookDetector> {
         let (path, cuts) = choose(trained, general_detector)?;
-        let session = bookspotter_ocr::session(&path)?;
-        Ok(BookDetector { cuts, session })
+        let network = Network::new(&path)?;
+        Ok(BookDetector { cuts, network })
     }
 
     pub fn find(&mut self, image: &impl Image) -> Result<Vec<Find>> {
@@ -56,42 +55,43 @@ impl BookDetector {
                 }
             }
         }
-        let input = TensorRef::from_array_view(([1, 3, size, size], input.as_slice()))?;
-        let outputs = self.session.run(ort::inputs![input])?;
-        let (shape, values) = outputs[0].try_extract_tensor::<f32>()?;
-        let columns = usize::try_from(shape[shape.len() - 1])?;
-        ensure!(
-            columns > 5 + BOOK_CLASS,
-            "the book detector has no class for books"
-        );
-        let (mut boxes, mut scores) = (Vec::new(), Vec::new());
-        for (row, (x, y, stride)) in values.chunks_exact(columns).zip(grid()) {
-            let score = row[4] * row[5 + BOOK_CLASS];
-            if score < MIN_SCORE {
-                continue;
-            }
-            let centre = [(row[0], x), (row[1], y)]
-                .map(|(v, at)| (f64::from(v) + at as f64) * stride as f64 / r);
-            let [wide, tall] = [row[2], row[3]].map(|v| f64::from(v.exp()) * stride as f64 / r);
-            boxes.push([centre[0] - wide / 2.0, centre[1] - tall / 2.0, wide, tall]);
-            scores.push(score);
-        }
-        let kept = suppress(&boxes, &scores).into_iter();
-        Ok(kept
-            .map(|i| {
-                let [x, y, wide, tall] = boxes[i];
-                let bbox = [
-                    x.clamp(0.0, w),
-                    y.clamp(0.0, h),
-                    (x + wide).clamp(0.0, w),
-                    (y + tall).clamp(0.0, h),
-                ];
-                Find {
-                    bbox,
-                    score: f64::from(scores[i]),
+        self.network
+            .run([1, 3, size, size], &input, |shape, values| {
+                let columns = usize::try_from(shape[shape.len() - 1])?;
+                ensure!(
+                    columns > 5 + BOOK_CLASS,
+                    "the book detector has no class for books"
+                );
+                let (mut boxes, mut scores) = (Vec::new(), Vec::new());
+                for (row, (x, y, stride)) in values.chunks_exact(columns).zip(grid()) {
+                    let score = row[4] * row[5 + BOOK_CLASS];
+                    if score < MIN_SCORE {
+                        continue;
+                    }
+                    let centre = [(row[0], x), (row[1], y)]
+                        .map(|(v, at)| (f64::from(v) + at as f64) * stride as f64 / r);
+                    let [wide, tall] =
+                        [row[2], row[3]].map(|v| f64::from(v.exp()) * stride as f64 / r);
+                    boxes.push([centre[0] - wide / 2.0, centre[1] - tall / 2.0, wide, tall]);
+                    scores.push(score);
                 }
+                let kept = suppress(&boxes, &scores).into_iter();
+                Ok(kept
+                    .map(|i| {
+                        let [x, y, wide, tall] = boxes[i];
+                        let bbox = [
+                            x.clamp(0.0, w),
+                            y.clamp(0.0, h),
+                            (x + wide).clamp(0.0, w),
+                            (y + tall).clamp(0.0, h),
+                        ];
+                        Find {
+                            bbox,
+                            score: f64::from(scores[i]),
+                        }
+                    })
+                    .collect())
             })
-            .collect())
     }
 }
 

@@ -276,6 +276,7 @@ name = "bookspotter-ocr"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bookspotter-core",
  "opencv",
  "ort",
 ]
@@ -289,7 +290,6 @@ dependencies = [
  "bookspotter-ocr",
  "libheif-rs",
  "opencv",
- "ort",
  "sha2",
  "tempfile",
  "ureq",

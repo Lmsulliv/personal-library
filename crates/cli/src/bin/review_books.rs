@@ -229,8 +229,9 @@ fn main() -> Result<()> {
     });
     let address = format!("http://127.0.0.1:{port}/");
     log(format!("Review books at {address} (Ctrl+C to stop)"));
+    let opener = if cfg!(windows) { "explorer" } else { "open" };
     if !args.no_open
-        && let Err(e) = Command::new("open").arg(&address).status()
+        && let Err(e) = Command::new(opener).arg(&address).status()
     {
         log(format!("could not open the browser: {e}"));
     }

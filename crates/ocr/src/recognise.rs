@@ -7,10 +7,9 @@ use opencv::core::{
 };
 use opencv::imgproc::{INTER_CUBIC, get_perspective_transform_def, resize_def, warp_perspective};
 use opencv::prelude::*;
-use ort::{session::Session, value::TensorRef};
 
 use crate::detect::length;
-use crate::{Quad, planes, sort::argsort};
+use crate::{Network, Quad, planes, sort::argsort};
 
 const BATCH: usize = 6;
 const HEIGHT: usize = 48;
@@ -81,27 +80,29 @@ fn stack<'a>(images: impl ExactSizeIterator<Item = &'a Mat>, width: usize) -> Re
 
 /// Finds lines that are upside down.
 pub struct Turner {
-    session: Session,
+    network: Network,
 }
 
 impl Turner {
     const WIDTH: usize = 192;
     const SURE: f32 = 0.9;
 
-    pub fn new(session: Session) -> Turner {
-        Turner { session }
+    pub fn new(network: Network) -> Turner {
+        Turner { network }
     }
 
     pub fn turn(&mut self, images: &mut [Mat]) -> Result<()> {
         for batch in batches(images) {
             let input = stack(batch.iter().map(|&i| &images[i]), Self::WIDTH)?;
             let shape = [batch.len(), 3, HEIGHT, Self::WIDTH];
-            let output = self
-                .session
-                .run(ort::inputs![TensorRef::from_array_view((shape, &*input))?])?;
-            let (_, scores) = output[0].try_extract_tensor::<f32>()?;
-            for (&i, score) in batch.iter().zip(scores.as_chunks::<2>().0) {
-                if score[1] > score[0] && score[1] > Self::SURE {
+            let over = self.network.run(shape, &input, |_, scores| {
+                let scores = scores.as_chunks::<2>().0.iter();
+                Ok(scores
+                    .map(|s| s[1] > s[0] && s[1] > Self::SURE)
+                    .collect::<Vec<_>>())
+            })?;
+            for (&i, over) in batch.iter().zip(over) {
+                if over {
                     images[i] = turned(&images[i], ROTATE_180)?;
                 }
             }
@@ -111,7 +112,7 @@ impl Turner {
 }
 
 pub struct Recogniser {
-    session: Session,
+    network: Network,
     /// What each output of the network stands for. The first is a gap between letters.
     letters: Vec<String>,
 }
@@ -120,8 +121,9 @@ impl Recogniser {
     /// Narrower batches are padded to this width.
     const WIDTH: f64 = 320.0;
 
-    pub fn new(session: Session) -> Result<Recogniser> {
-        let list = session
+    pub fn new(network: Network) -> Result<Recogniser> {
+        let list = network
+            .session()
             .metadata()?
             .custom("character")
             .context("the reading model lists no letters")?;
@@ -131,7 +133,7 @@ impl Recogniser {
             .chain([" "])
             .map(String::from)
             .collect();
-        Ok(Recogniser { session, letters })
+        Ok(Recogniser { network, letters })
     }
 
     /// The text in each image, and how sure it is.
@@ -145,13 +147,16 @@ impl Recogniser {
             let width = (HEIGHT as f64 * widest) as usize;
             let input = stack(batch.iter().map(|&i| &images[i]), width)?;
             let shape = [batch.len(), 3, HEIGHT, width];
-            let output = self
-                .session
-                .run(ort::inputs![TensorRef::from_array_view((shape, &*input))?])?;
-            let (shape, scores) = output[0].try_extract_tensor::<f32>()?;
-            let (steps, kinds) = (shape[1] as usize, shape[2] as usize);
-            for (&i, scores) in batch.iter().zip(scores.chunks_exact(steps * kinds)) {
-                texts[i] = decode(scores.chunks_exact(kinds), &self.letters)?;
+            let letters = &self.letters;
+            let read = self.network.run(shape, &input, |shape, scores| {
+                let (steps, kinds) = (shape[1] as usize, shape[2] as usize);
+                scores
+                    .chunks_exact(steps * kinds)
+                    .map(|scores| decode(scores.chunks_exact(kinds), letters))
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            for (&i, text) in batch.iter().zip(read) {
+                texts[i] = text;
             }
         }
         Ok(texts)

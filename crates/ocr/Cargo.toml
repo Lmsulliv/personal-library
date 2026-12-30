@@ -5,7 +5,10 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+bookspotter-core.workspace = true
 anyhow.workspace = true
 opencv.workspace = true
 ort.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+ort = { workspace = true, features = ["directml"] } # for the graphics card

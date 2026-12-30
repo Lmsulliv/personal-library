@@ -7,9 +7,8 @@ use opencv::imgproc::{
     resize_def,
 };
 use opencv::prelude::*;
-use ort::{session::Session, value::TensorRef};
 
-use crate::{Quad, clipper, order, planes, to_32};
+use crate::{Network, Quad, clipper, order, planes, to_32};
 
 /// The image is enlarged until its short side is this long.
 const SHORT_SIDE: f64 = 736.0;
@@ -22,12 +21,12 @@ const SMALLEST: f32 = 3.0;
 const SAME_LINE: f32 = 10.0;
 
 pub struct Detector {
-    session: Session,
+    network: Network,
 }
 
 impl Detector {
-    pub fn new(session: Session) -> Detector {
-        Detector { session }
+    pub fn new(network: Network) -> Detector {
+        Detector { network }
     }
 
     /// Boxes round lines of text, from top to bottom and left to right.
@@ -46,13 +45,10 @@ impl Detector {
         // Not quite v / 255, which rounds differently.
         let table = std::array::from_fn(|v| (v as f32 * (1.0 / 255.0) - 0.5) / 0.5);
         planes(&resized, &table, w, &mut input)?;
-        let output = self.session.run(ort::inputs![TensorRef::from_array_view((
-            [1, 3, h, w],
-            &*input
-        ))?])?;
-        let (_, map) = output[0].try_extract_tensor::<f32>()?;
-        let map = Mat::new_rows_cols_with_data(size.height, size.width, &map[..w * h])?;
-        Ok(reading_order(boxes(&map, width, height)?))
+        self.network.run([1, 3, h, w], &input, |_, map| {
+            let map = Mat::new_rows_cols_with_data(size.height, size.width, &map[..w * h])?;
+            Ok(reading_order(boxes(&map, width, height)?))
+        })
     }
 }
 

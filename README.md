@@ -4,7 +4,7 @@ Identifies books in photos, video files, webcams and network streams.
 
 ## Setup
 
-Needs a Mac with Apple silicon, [Rust](https://rustup.rs), [Homebrew](https://brew.sh) and Apple's command line tools
+On Windows, see [below](#windows). Otherwise this needs a Mac with Apple silicon, [Rust](https://rustup.rs), [Homebrew](https://brew.sh) and Apple's command line tools
 (`xcode-select --install`).
 
     scripts/build-native.sh      # once: OpenCV, ffmpeg, libheif and ONNX Runtime; about 10 minutes
@@ -14,6 +14,31 @@ The script builds only the parts that are needed, in `~/.cache/bookspotter-build
 the computer. The program uses the libraries there, so keep that folder. The models for
 reading text are downloaded to `~/.cache/bookspotter` when first needed: 139 MB for photos and `--detail`, 32 MB for
 other video.
+
+### Windows
+
+Needs 64-bit Windows, [Rust](https://rustup.rs), [git](https://git-scm.com) and the C++ part of
+[Visual Studio's build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (2019 or later). In PowerShell:
+
+    scripts\build-native.ps1     # once: OpenCV, ONNX Runtime, LLVM and libheif; downloads about 1 GB
+    cargo build --release
+
+If Windows refuses to run the script, start it with `powershell -ExecutionPolicy Bypass -File scripts\build-native.ps1`.
+It keeps everything in `%USERPROFILE%\.cache\bookspotter-build`, and puts the DLLs that the programs need in
+`target\release`: run it again after `cargo clean`, or if this folder is moved.
+
+Photos and video are read with the graphics card, of any make, if it supports DirectX 12: 6 to 13 times as fast
+as an 8-core processor on an RTX 5070, depending on what else uses it. If that doesn't work, or its memory is full, the processor takes over and a message says so.
+Set `BOOKSPOTTER_DEVICE` to `cpu` to leave the card alone.
+
+Elsewhere in this file, read these for their Mac counterparts:
+
+| Mac | Windows |
+| --- | --- |
+| `target/release/bookspotter` | `target\release\bookspotter.exe` |
+| `scripts/build-library.sh --keep` | `scripts\build-library.ps1 -Keep` |
+| `~/.cache/bookspotter` | `%USERPROFILE%\.cache\bookspotter` |
+| `export NAME="value"` in `~/.zshrc` | `[Environment]::SetEnvironmentVariable('NAME', 'value', 'User')`, once |
 
 ### Open Library on this computer (optional)
 
